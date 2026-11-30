@@ -20,7 +20,7 @@ STEPS = [
     ("poly", "Polygonisieren", "GDALPolygonize, blockweise"),
     ("holes", "Löcher schließen", "Innenringe unter der Mindestfläche fallen weg"),
     ("smooth", "Glätten", "Douglas-Peucker im Abweichungsbudget, dann Chaikin"),
-    ("merge", "Merge und GPKG", "ein Layer je Ordner, Attribute aus dem Ordnernamen"),
+    ("merge", "Merge und GPKG", "Raster des Ordners vereinigt, Löcher erneut geschlossen, Attribute aus dem Ordnernamen"),
 ]
 STEP_KEYS = [s[0] for s in STEPS]
 SUBDIRS = {"down": "1_down", "grey": "2_grey", "mask": "3_mask",
@@ -28,6 +28,10 @@ SUBDIRS = {"down": "1_down", "grey": "2_grey", "mask": "3_mask",
 CREATE = ["TILED=YES", "BLOCKXSIZE=512", "BLOCKYSIZE=512", "COMPRESS=LZW", "BIGTIFF=IF_SAFER"]
 FOLDER_STEM = "_ordner"
 STRIPE = 256
+DEV_QUANTILE = 99
+SEARCH_PRECISION = 0.05
+LOW_TOL = 1.0
+WORST_MIN_VERTICES = 20
 
 
 def de(x, digits=3):
@@ -350,8 +354,7 @@ def to_wgs84(srs, x, y):
     return point[1], point[0]
 
 
-def close_holes(work, stem, min_hole_area):
-    geom, srs = read_geometry(result_path(work, stem, "poly"))
+def drop_small_holes(geom, min_hole_area):
     kept, closed, smallest = [], 0, None
     for poly in geom.geoms:
         rings = []
@@ -363,7 +366,17 @@ def close_holes(work, stem, min_hole_area):
             else:
                 closed += 1
         kept.append(Polygon(poly.exterior, rings))
-    new = MultiPolygon(kept)
+    # islands inside a closed hole would end up nested in the filled shell
+    return as_multi(unary_union(kept)), closed, smallest
+
+
+def hole_count(geom):
+    return sum(len(p.interiors) for p in geom.geoms)
+
+
+def close_holes(work, stem, min_hole_area):
+    geom, srs = read_geometry(result_path(work, stem, "poly"))
+    new, closed, smallest = drop_small_holes(geom, min_hole_area)
     gain = (new.area / geom.area - 1) * 100 if geom.area else 0.0
     out_path = str(step_output(work, "holes", stem))
     write_geometry(out_path, stem, srs, new, {"raster": stem})
@@ -394,94 +407,154 @@ def chaikin(ring, iterations):
     return LinearRing(np.vstack([pts, pts[:1]]))
 
 
-def one_way(points_of, line):
-    c = np.asarray(line.coords)
-    tree = shapely.STRtree(shapely.linestrings(np.stack([c[:-1], c[1:]], axis=1)))
+def segment_tree(ring):
+    c = np.asarray(ring.coords)
+    return shapely.STRtree(shapely.linestrings(np.stack([c[:-1], c[1:]], axis=1)))
+
+
+def distances(points_of, tree):
     _, dist = tree.query_nearest(shapely.points(np.asarray(points_of.coords)), return_distance=True)
-    return float(dist.max())
+    return dist
 
 
-def deviation(a, b):
-    return max(one_way(a, b), one_way(b, a))
+def deviation(original, cand, original_tree=None):
+    tree = original_tree if original_tree is not None else segment_tree(original)
+    return np.concatenate([distances(original, segment_tree(cand)), distances(cand, tree)])
 
 
-def smooth_ring(ring, max_deviation, iterations):
+def within_budget(dist, max_deviation, peak):
+    return np.percentile(dist, DEV_QUANTILE) <= max_deviation and dist.max() <= peak
+
+
+def repaired(ring):
+    if ring.is_valid:
+        return ring
+    parts = [p for p in shapely.get_parts(shapely.get_parts(shapely.make_valid(Polygon(ring))))
+             if p.geom_type == "Polygon" and not p.is_empty]
+    return max(parts, key=lambda p: p.area).exterior if parts else None
+
+
+def candidate(ring, tree, tol, its, max_deviation, peak, segment):
+    # Chaikin cuts corners by a quarter of the edge length, so long straight edges blow the budget
+    cand = chaikin(LinearRing(shapely.segmentize(dp(ring, tol), segment)), its)
+    # one narrow channel makes the whole ring self-intersect; cut the loop off instead of rejecting the ring
+    cand = repaired(cand)
+    if cand is not None and within_budget(deviation(ring, cand, tree), max_deviation, peak):
+        return cand
+    return None
+
+
+def smooth_ring(ring, max_deviation, peak, segment, iterations, floor):
+    tree = segment_tree(ring)
+    low = min(floor, max_deviation)
     for its in range(iterations, 0, -1):
-        lo, hi, best = 0.0, max_deviation, None
-        for _ in range(8):
+        cand = candidate(ring, tree, max_deviation, its, max_deviation, peak, segment)
+        if cand is not None:
+            return cand, max_deviation
+        lo, hi, best = low, max_deviation, None
+        while hi - lo > SEARCH_PRECISION:
             mid = (lo + hi) / 2
-            # Chaikin cuts corners by a quarter of the edge length, so long straight edges blow the budget
-            cand = chaikin(LinearRing(shapely.segmentize(dp(ring, mid), 2 * max_deviation)), its)
-            if cand.is_valid and deviation(ring, cand) <= max_deviation:
-                best, lo = cand, mid
+            cand = candidate(ring, tree, mid, its, max_deviation, peak, segment)
+            if cand is not None:
+                best, lo = (cand, mid), mid
             else:
                 hi = mid
+        if best is None:
+            cand = candidate(ring, tree, low, its, max_deviation, peak, segment)
+            best = (cand, low) if cand is not None else None
         if best is not None:
-            return best, True
-    return ring, False
+            return best
+    return ring, None
+
+
+def rings(poly):
+    return [poly.exterior, *poly.interiors]
+
+
+def right_angles(ring):
+    p = np.asarray(ring.coords[:-1])
+    if len(p) < 3:
+        return 0, 0
+    a = np.roll(p, 1, axis=0) - p
+    b = np.roll(p, -1, axis=0) - p
+    na, nb = np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1)
+    ok = (na > 0) & (nb > 0)
+    cos = np.zeros(len(p))
+    cos[ok] = (a[ok, 0] * b[ok, 0] + a[ok, 1] * b[ok, 1]) / (na[ok] * nb[ok])
+    ang = np.degrees(np.arccos(np.clip(cos, -1, 1)))
+    return int((np.abs(ang - 90) < 5).sum()), len(p)
 
 
 def right_angle_share(geom):
-    hits = total = 0
-    for poly in geom.geoms:
-        for ring in [poly.exterior, *poly.interiors]:
-            p = np.asarray(ring.coords[:-1])
-            if len(p) < 3:
-                continue
-            a = np.roll(p, 1, axis=0) - p
-            b = np.roll(p, -1, axis=0) - p
-            na, nb = np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1)
-            ok = (na > 0) & (nb > 0)
-            cos = np.zeros(len(p))
-            cos[ok] = (a[ok, 0] * b[ok, 0] + a[ok, 1] * b[ok, 1]) / (na[ok] * nb[ok])
-            ang = np.degrees(np.arccos(np.clip(cos, -1, 1)))
-            hits += int((np.abs(ang - 90) < 5).sum())
-            total += len(p)
-    return hits / total * 100 if total else 0.0
+    counts = [right_angles(r) for poly in geom.geoms for r in rings(poly)]
+    total = sum(n for _, n in counts)
+    return sum(h for h, _ in counts) / total * 100 if total else 0.0
+
+
+def worst_ring(geom):
+    worst = None
+    for i, poly in enumerate(geom.geoms):
+        for j, ring in enumerate(rings(poly)):
+            hits, total = right_angles(ring)
+            if total >= WORST_MIN_VERTICES and (worst is None or hits / total > worst[0]):
+                worst = (hits / total * 100, f"Teil {i + 1} außen" if j == 0 else f"Teil {i + 1} Loch {j}")
+    return worst
 
 
 def vertex_count(geom):
     return sum(len(p.exterior.coords) + sum(len(r.coords) for r in p.interiors) for p in geom.geoms)
 
 
-def smooth(work, stem, max_deviation, iterations):
+def smooth(work, stem, max_deviation, iterations, peak, segment):
     geom, srs = read_geometry(result_path(work, stem, "holes"))
-    result, reverted = [], 0
+    floor = (read_metrics(work, stem).get("mask") or {}).get("px_area", 0.0) ** 0.5
+    result, tols = [], []
     for poly in geom.geoms:
-        ext, ok = smooth_ring(poly.exterior, max_deviation, iterations)
-        if not ok or not Polygon(ext, poly.interiors).is_valid:
-            ext, reverted = poly.exterior, reverted + 1
+        ext, tol = smooth_ring(poly.exterior, max_deviation, peak, segment, iterations, floor)
+        if tol is None or not Polygon(ext, poly.interiors).is_valid:
+            ext, tol = poly.exterior, None
         shell = Polygon(ext)
-        rings = []
+        kept, ring_tols = [], [tol]
         for ring in poly.interiors:
-            cand, ok = smooth_ring(ring, max_deviation, iterations)
+            cand, tol = smooth_ring(ring, max_deviation, peak, segment, iterations, floor)
             hole = Polygon(cand)
-            clash = any(hole.intersects(Polygon(r)) for r in rings)
-            if not ok or not cand.is_valid or not shell.contains(hole) or clash:
-                cand, reverted = ring, reverted + 1
-            rings.append(cand)
-        result.append(Polygon(ext, rings))
-    accepted = []
-    for original, cand in zip(geom.geoms, result):
-        if any(cand.intersection(a).area > 0 for a in accepted):
-            cand, reverted = original, reverted + 1
-        accepted.append(cand)
-    new = MultiPolygon(accepted)
+            clash = any(hole.intersects(Polygon(r)) for r in kept)
+            if tol is None or not cand.is_valid or not shell.contains(hole) or clash:
+                cand, tol = ring, None
+            kept.append(cand)
+            ring_tols.append(tol)
+        result.append(Polygon(ext, kept))
+        tols.append(ring_tols)
+    new = MultiPolygon(result)
+    if not new.is_valid:
+        # neighbouring parts may overlap after smoothing; merging them keeps every ring in its budget
+        new = as_multi(unary_union(result))
     out_path = str(step_output(work, "smooth", stem))
     write_geometry(out_path, stem, srs, new, {"raster": stem})
-    dev = max(deviation(geom.geoms[i].exterior, new.geoms[i].exterior)
-              for i in range(len(new.geoms)))
+    dists = [deviation(a, b) for old, cur, ring_tols in zip(geom.geoms, result, tols)
+             for a, b, tol in zip(rings(old), rings(cur), ring_tols) if tol is not None]
+    dist = np.concatenate(dists) if dists else np.zeros(1)
+    quantile, top = float(np.percentile(dist, DEV_QUANTILE)), float(dist.max())
+    flat = [tol for ring_tols in tols for tol in ring_tols]
+    reverted = flat.count(None)
+    low = sum(tol is None or tol < LOW_TOL for tol in flat)
     before_ang, after_ang = right_angle_share(geom), right_angle_share(new)
     stairs = after_ang > 20
-    gauges = [["Größte Abweichung", f"{de(dev, 2)} von {de(max_deviation, 2)} m",
-               "flag" if dev > max_deviation else "ok"],
+    off = quantile > max_deviation or top > peak
+    worst = worst_ring(new)
+    gauges = [[f"Abweichung {DEV_QUANTILE} % / Spitze",
+               f"{de(quantile, 2)} / {de(top, 2)} von {de(max_deviation, 2)} / {de(peak, 2)} m",
+               "flag" if off else "ok"],
               ["Ecken mit 90 Grad", f"{de(before_ang, 1)} → {de(after_ang, 1)} %",
                "flag" if stairs else "ok"],
+              [f"Ringe mit Douglas-Wert unter {de(LOW_TOL, 0)} m", f"{low} von {len(flat)}", "ok"],
               ["Geometrie gültig", f"ja, {reverted} Ring(e) ungeglättet" if new.is_valid else "nein",
                "ok" if new.is_valid else "flag"]]
-    return {"path": out_path, "flag": dev > max_deviation or not new.is_valid or stairs, "gauges": gauges,
-            "before": f"Treppenkanten, {vertex_count(geom)} Ecken",
-            "after": f"geglättet, {vertex_count(new)} Ecken"}
+    after = f"geglättet, {vertex_count(new)} Ecken"
+    if worst:
+        after += f", am eckigsten {worst[1]} mit {de(worst[0], 0)} % 90-Grad-Ecken"
+    return {"path": out_path, "flag": off or not new.is_valid or stairs, "gauges": gauges,
+            "before": f"Treppenkanten, {vertex_count(geom)} Ecken", "after": after}
 
 
 def folder_attributes(folder_name, pattern):
@@ -492,7 +565,35 @@ def folder_attributes(folder_name, pattern):
     return attrs, bool(match)
 
 
-def merge(work, out_dir, folder_name, stems, pattern):
+def as_multi(geom):
+    return MultiPolygon([p for p in shapely.get_parts(geom) if p.geom_type == "Polygon"])
+
+
+def overlaps(geoms):
+    tree = shapely.STRtree(geoms)
+    pairs, area = 0, 0.0
+    for i, j in zip(*tree.query(geoms, predicate="intersects")):
+        if i < j:
+            shared = geoms[i].intersection(geoms[j]).area
+            pairs += shared > 0
+            area += shared
+    return pairs, area
+
+
+def add_layer(source, name, srs, fields, rows):
+    layer = source.CreateLayer(name, srs, ogr.wkbMultiPolygon)
+    for key in fields:
+        layer.CreateField(ogr.FieldDefn(key, ogr.OFTString))
+    for geom, props in rows:
+        feature = ogr.Feature(layer.GetLayerDefn())
+        for key, value in props.items():
+            feature.SetField(key, value)
+        feature.SetGeometry(ogr.CreateGeometryFromWkb(geom.wkb))
+        layer.CreateFeature(feature)
+        feature = None
+
+
+def merge(work, out_dir, folder_name, stems, pattern, min_hole_area):
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     out_path = str(Path(out_dir) / f"{folder_name}.gpkg")
     attrs, matched = folder_attributes(folder_name, pattern)
@@ -504,33 +605,30 @@ def merge(work, out_dir, folder_name, stems, pattern):
         geom, stem_srs = read_geometry(done["path"])
         labels.add(crs_label(stem_srs))
         srs = srs or stem_srs
-        rows.append((geom, {**attrs, "raster": stem}))
+        rows.append((geom, {"raster": stem, **attrs}))
     if not rows:
         raise RuntimeError("kein einziges geglättetes Polygon im Ordner")
+    singles = [g for g, _ in rows]
+    union = as_multi(unary_union(singles))
+    merged, closed, _ = drop_small_holes(union, min_hole_area)
+    pairs, shared = overlaps(singles)
     if Path(out_path).exists():
         Path(out_path).unlink()
     source = ogr.GetDriverByName("GPKG").CreateDataSource(out_path)
-    layer = source.CreateLayer(folder_name, srs, ogr.wkbMultiPolygon)
-    fields = ["raster", *attrs]
-    for key in fields:
-        layer.CreateField(ogr.FieldDefn(key, ogr.OFTString))
-    for geom, props in rows:
-        feature = ogr.Feature(layer.GetLayerDefn())
-        for key, value in props.items():
-            feature.SetField(key, value)
-        feature.SetGeometry(ogr.CreateGeometryFromWkb(geom.wkb))
-        layer.CreateFeature(feature)
-        feature = None
-    written = layer.GetFeatureCount()
-    layer, source = None, None
-    gauges = [["Features", f"{written} von {len(stems)} Rastern",
-               "ok" if written == len(stems) else "flag"],
+    add_layer(source, folder_name, srs, list(attrs), [(merged, attrs)])
+    add_layer(source, f"{folder_name}_einzeln", srs, ["raster", *attrs], rows)
+    source = None
+    written = len(rows)
+    gauges = [["Raster im Ordner", f"{written} von {len(stems)}", "ok" if written == len(stems) else "flag"],
               ["CRS im Ordner", sorted(labels)[0] if len(labels) == 1 else f"{len(labels)} verschiedene",
                "ok" if len(labels) == 1 else "flag"],
               ["Attribute aus dem Ordnernamen",
                ", ".join(f"{k}={v}" for k, v in attrs.items() if k != "ordner") if matched else "Muster passt nicht",
-               "ok" if matched else "flag"]]
+               "ok" if matched else "flag"],
+              ["Überlappung", f"{pairs} Paar(e), {de(shared, 0)} m²", "ok"],
+              ["Löcher nach dem Vereinigen", f"{closed} geschlossen, {hole_count(merged)} bleiben", "ok"]]
     return {"path": out_path, "flag": written != len(stems) or len(labels) != 1 or not matched,
             "gauges": gauges,
-            "before": f"{len(stems)} Einzeldateien",
-            "after": f"1 Layer, {written} Features"}
+            "before": f"{written} Einzelpolygone, {sum(len(g.geoms) for g in singles)} Teile",
+            "after": f"vereinigt: {len(merged.geoms)} Teil(e), {hole_count(merged)} Löcher; "
+                     f"einzeln im Layer {folder_name}_einzeln"}

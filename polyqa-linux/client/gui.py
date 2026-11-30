@@ -1,12 +1,16 @@
 import base64
+import json
 import tempfile
+from array import array
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThread, QThreadPool, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QDesktopServices, QFontMetrics, QIcon, QPixmap
-from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-                               QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QHBoxLayout,
-                               QLabel, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget)
+from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, Qt, QThread, QThreadPool, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import (QColor, QDesktopServices, QFontMetrics, QIcon, QPainterPath, QPen, QPixmap,
+                           QPolygonF, QTransform)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
+                               QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView,
+                               QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QSizePolicy,
+                               QSplitter, QVBoxLayout, QWidget)
 
 import settings
 import transport
@@ -57,25 +61,51 @@ QPushButton#markBad { background: #f6e4ec; border-color: #ab1f68; color: #ab1f68
 QLineEdit { border: 1px solid #c7d1cc; padding: 5px; background: #ffffff; }
 QGraphicsView { border: none; background: #eef1ed; }
 QFrame#sep { background: #dde4df; }
+QSplitter::handle:horizontal { background: transparent; border-left: 1px solid #dde4df; }
 """
+
+LINE_STYLES = {"before": ("#10242e", 2, Qt.SolidLine, 3),
+               "after": ("#1f6273", 2, Qt.SolidLine, 3),
+               "ghost": ("#10242e", 1, Qt.DashLine, 2)}
+SIDES = ("before", "after")
+DETAIL_MS = 400
+RAIL_MIN = 140
+HANDLE = 5
+
+
+class ElidedLabel(QLabel):
+    def __init__(self, text=""):
+        super().__init__(text)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.set_full(text)
+
+    def set_full(self, text):
+        self.full = text
+        self.setToolTip(text)
+        self.elide()
+
+    def elide(self):
+        self.setText(QFontMetrics(self.font()).elidedText(self.full, Qt.ElideMiddle, self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.elide()
 
 
 class Row(QWidget):
     clicked = Signal()
 
-    def __init__(self, left, left_style, rights, left_width):
+    def __init__(self, left, left_style, rights):
         super().__init__()
         self.setObjectName("row")
         self.setAttribute(Qt.WA_StyledBackground)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 5, 12, 5)
         lay.setSpacing(8)
-        a = QLabel()
+        a = ElidedLabel(left)
         a.setObjectName(left_style)
-        a.setText(QFontMetrics(a.font()).elidedText(left, Qt.ElideMiddle, left_width))
-        a.setToolTip(left)
-        lay.addWidget(a)
-        lay.addStretch(1)
+        lay.addWidget(a, 1)
         for text, style in rights:
             b = QLabel(text)
             b.setObjectName(style)
@@ -87,26 +117,60 @@ class Row(QWidget):
 
 
 class Pane(QGraphicsView):
-    zoomed = Signal(float)
+    moved = Signal()
 
     def __init__(self):
         super().__init__()
         self.setScene(QGraphicsScene(self))
-        self.item = QGraphicsPixmapItem()
-        self.scene().addItem(self.item)
+        self.base = QGraphicsPixmapItem()
+        self.detail = QGraphicsPixmapItem()
+        self.detail.setZValue(1)
+        self.scene().addItem(self.base)
+        self.scene().addItem(self.detail)
+        self.lines = {"base": [], "detail": []}
         self.setDragMode(QGraphicsView.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setMinimumHeight(300)
+        for bar in (self.horizontalScrollBar(), self.verticalScrollBar()):
+            bar.valueChanged.connect(lambda _: self.moved.emit())
 
-    def show_image(self, path):
-        pix = QPixmap(str(path)) if path else QPixmap()
-        self.item.setPixmap(pix)
-        self.setSceneRect(self.item.boundingRect())
+    def has_image(self):
+        return not self.base.pixmap().isNull()
+
+    def show_base(self, pix):
+        self.base.setPixmap(pix)
+        self.show_detail(QPixmap(), QRectF())
+        self.set_lines("base", [])
+        self.setSceneRect(self.base.boundingRect())
+
+    def show_detail(self, pix, rect):
+        self.detail.setPixmap(pix)
+        self.set_lines("detail", [])
         if not pix.isNull():
-            self.fitInView(self.item, Qt.KeepAspectRatio)
+            self.detail.setPos(rect.topLeft())
+            self.detail.setTransform(QTransform.fromScale(rect.width() / pix.width(),
+                                                          rect.height() / pix.height()))
+
+    def set_lines(self, which, items):
+        for item in self.lines[which]:
+            self.scene().removeItem(item)
+        self.lines[which] = items
+        for item in items:
+            self.scene().addItem(item)
+
+    def fit(self):
+        if self.has_image():
+            self.fitInView(self.base, Qt.KeepAspectRatio)
+
+    def visible(self):
+        return self.mapToScene(self.viewport().rect()).boundingRect().intersected(self.sceneRect())
 
     def wheelEvent(self, event):
-        self.zoomed.emit(1.15 if event.angleDelta().y() > 0 else 1 / 1.15)
+        if not self.has_image():
+            return
+        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+        self.scale(factor, factor)
+        self.moved.emit()
 
 
 class CallSignals(QObject):
@@ -132,45 +196,69 @@ POLL_MS = 3000
 
 
 class Worker(QObject):
-    step_done = Signal(str, bool)
+    step_done = Signal(str, str, bool)
+    folder_done = Signal(str, object)
     progress = Signal(str)
     failed = Signal(str, str)
     finished = Signal()
 
-    def __init__(self, cfg, folder, steps, labels, fresh, attach):
+    def __init__(self, cfg, folders, steps, labels, fresh, attach, batch=False):
         super().__init__()
-        self.cfg, self.folder, self.steps, self.labels = cfg, folder, steps, labels
-        self.fresh, self.attach = fresh, attach
+        self.cfg, self.folders, self.steps, self.labels = cfg, folders, steps, labels
+        self.fresh, self.attach, self.batch = fresh, attach, batch
+        self.folder = folders[0]
+        self.cancelled = False
+        self.error_folders = []
+
+    def open_steps(self, folder):
+        states = transport.call(self.cfg, "state", folder=folder)["steps"]
+        return [k for k in self.steps if states.get(k) == "offen"]
+
+    def run_folder(self, folder, steps, prefix):
+        if not self.attach:
+            transport.call(self.cfg, "start", folder=folder, step=",".join(steps),
+                           fresh=self.fresh, through=self.batch)
+        seen = 0
+        while True:
+            job = transport.call(self.cfg, "status", folder=folder)["job"]
+            for step in job["done"][seen:]:
+                self.step_done.emit(folder, step, step == job["flag"])
+            seen = len(job["done"])
+            if job["running"] and job["step"] and job["total"]:
+                self.progress.emit(f"{prefix}{self.labels[job['step']]}: {job['stem']} "
+                                   f"({job['index']} von {job['total']})")
+            if job["error"]:
+                text = "\n\n".join(t for t in (job["error"], job.get("trace")) if t)
+                settings.log(f"{folder} {job['step']}: {text}")
+                if self.batch:
+                    self.error_folders.append(folder)
+                    return True
+                self.failed.emit(job["step"] or "", text)
+                return False
+            if job["broken"]:
+                settings.log(f"{folder} {job['step']}: Rechnung auf dem Server abgebrochen "
+                             f"(Ausgabe in polyqa_work/{folder}/job.log)")
+                self.failed.emit("" if self.batch else (job["step"] or ""),
+                                 f"{prefix}angehalten oder abgebrochen – „Ordner rechnen“ "
+                                 "macht beim nächsten offenen Raster weiter")
+                return False
+            if not job["running"]:
+                return True
+            QThread.msleep(POLL_MS)
 
     @Slot()
     def run(self):
-        seen = 0
         try:
-            if not self.attach:
-                transport.call(self.cfg, "start", folder=self.folder, step=",".join(self.steps),
-                               fresh=self.fresh)
-            while True:
-                job = transport.call(self.cfg, "status", folder=self.folder)["job"]
-                for step in job["done"][seen:]:
-                    self.step_done.emit(step, step == job["flag"])
-                seen = len(job["done"])
-                if job["running"] and job["step"] and job["total"]:
-                    self.progress.emit(f"{self.labels[job['step']]}: {job['stem']} "
-                                       f"({job['index']} von {job['total']})")
-                if job["error"]:
-                    text = "\n\n".join(t for t in (job["error"], job.get("trace")) if t)
-                    settings.log(f"{self.folder} {job['step']}: {text}")
-                    self.failed.emit(job["step"] or "", text)
-                    return
-                if job["broken"]:
-                    settings.log(f"{self.folder} {job['step']}: Rechnung auf dem Server abgebrochen "
-                                 f"(Ausgabe in polyqa_work/{self.folder}/job.log)")
-                    self.failed.emit(job["step"] or "", "angehalten oder abgebrochen – „Ordner rechnen“ "
-                                                         "macht beim nächsten offenen Raster weiter")
-                    return
-                if not job["running"]:
+            for n, folder in enumerate(self.folders, 1):
+                if self.cancelled:
                     break
-                QThread.msleep(POLL_MS)
+                self.folder = folder
+                prefix = f"Ordner {n}/{len(self.folders)} · {folder} · " if self.batch else ""
+                steps = self.open_steps(folder) if self.batch and not self.fresh else self.steps
+                if steps and not self.run_folder(folder, steps, prefix):
+                    return
+                if self.batch:
+                    self.folder_done.emit(folder, transport.call(self.cfg, "state", folder=folder)["summary"])
         except Exception as exc:
             self.failed.emit("", str(exc))
             return
@@ -284,7 +372,14 @@ class Parameters(QDialog):
                "Lücken, Wert senken."),
               ("max_deviation", "Größte Abweichung in Meter",
                "Wie weit die geglättete Linie höchstens vom Pixelumriss abweichen darf, bisher 3 m. "
-               "Der Douglas-Wert wird je Ring automatisch in diesem Rahmen gesucht."),
+               "Gilt für 99 % der Linie. Der Douglas-Wert wird je Ring automatisch in diesem Rahmen "
+               "gesucht, aber nie kleiner als ein Pixel."),
+              ("max_deviation_peak", "Ausreißer-Grenze in Meter",
+               "So weit dürfen einzelne Stellen abweichen, etwa schmale Nadeln oder tiefe Kerben, ohne "
+               "dass der ganze Ring ungeglättet bleibt. Standard 9 m, das Dreifache der Abweichung."),
+              ("segment_length", "Stützpunktabstand in Meter",
+               "Lange Kanten werden vor Chaikin in Stücke dieser Länge geteilt. Kürzer gibt engere "
+               "Rundungen, länger weitere Bögen. Standard 6 m, das Doppelte der Abweichung."),
               ("chaikin_iterations", "Chaikin-Durchläufe",
                "Wie rund die Ecken werden. Bisher 2, mehr als 3 bringt laut alten Messungen nichts. "
                "Passt ein Ring nicht ins Budget, wird er mit weniger Durchläufen geglättet."),
@@ -366,6 +461,20 @@ class Window(QWidget):
         self.thread = None
         self.error = ""
         self.logged = set()
+        self.view = None
+        self.view_key = None
+        self.side_notes = {}
+        self.syncing = False
+        self.detail_token = 0
+        self.detail_window = None
+        self.detail_timer = QTimer(self)
+        self.detail_timer.setSingleShot(True)
+        self.detail_timer.setInterval(DETAIL_MS)
+        self.detail_timer.timeout.connect(self.request_detail)
+        self.save_timer = QTimer(self)
+        self.save_timer.setSingleShot(True)
+        self.save_timer.setInterval(500)
+        self.save_timer.timeout.connect(self.save_rails)
         self.cache = Path(tempfile.gettempdir()) / "polyqa_cache"
         self.cache.mkdir(exist_ok=True)
         self.pool = QThreadPool.globalInstance()
@@ -394,19 +503,28 @@ class Window(QWidget):
         log = QPushButton("Log öffnen")
         log.setObjectName("quiet")
         log.clicked.connect(self.open_log)
+        self.all_btn = QPushButton("alle Ordner rechnen")
+        self.all_btn.clicked.connect(self.run_all)
+        self.all_fresh = QCheckBox("neu rechnen")
+        self.all_fresh.setToolTip("Aus: nur offene Schritte, fertige Ordner werden übersprungen. "
+                                  "An: alle Ordner komplett neu.")
         head.addWidget(self.head_label)
         head.addStretch(1)
+        head.addWidget(self.all_btn)
+        head.addWidget(self.all_fresh)
+        head.addSpacing(18)
         head.addWidget(log)
         head.addWidget(connection)
         head.addWidget(params)
         outer.addLayout(head)
         outer.addWidget(self.line())
 
-        body = QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
-        self.folder_layout = self.column(body, "rail", "Ordner", 230)
-        self.file_layout = self.column(body, "files", "Dateien", 270)
+        body = QSplitter(Qt.Horizontal)
+        body.setHandleWidth(HANDLE)
+        body.setChildrenCollapsible(False)
+        self.splitter = body
+        self.folder_layout = self.column(body, "rail", "Ordner")
+        self.file_layout = self.column(body, "files", "Dateien")
 
         stage = QVBoxLayout()
         stage.setContentsMargins(0, 0, 0, 0)
@@ -467,21 +585,20 @@ class Window(QWidget):
             header.setContentsMargins(14, 8, 14, 8)
             label = QLabel(caption)
             label.setObjectName("paneLabel")
-            note = QLabel()
+            note = ElidedLabel()
             note.setObjectName("muted")
+            note.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             header.addWidget(label)
-            header.addStretch(1)
-            header.addWidget(note)
+            header.addSpacing(12)
+            header.addWidget(note, 1)
             pane = Pane()
-            pane.zoomed.connect(self.zoom_both)
+            pane.moved.connect(lambda p=pane: self.view_moved(p))
             column.addLayout(header)
             column.addWidget(pane, 1)
             holder = QWidget()
             holder.setLayout(column)
             twin.addWidget(holder, 1)
             self.panes[side], self.pane_notes[side] = pane, note
-        for bar in ("horizontalScrollBar", "verticalScrollBar"):
-            getattr(self.panes["before"], bar)().valueChanged.connect(self.sync_scroll)
         stage.addLayout(twin, 1)
         stage.addWidget(self.line())
 
@@ -518,10 +635,20 @@ class Window(QWidget):
 
         holder = QWidget()
         holder.setLayout(stage)
-        body.addWidget(holder, 1)
-        outer.addLayout(body, 1)
+        body.addWidget(holder)
+        body.setStretchFactor(0, 0)
+        body.setStretchFactor(1, 0)
+        body.setStretchFactor(2, 1)
+        rails = list(self.cfg.get("rail_widths") or settings.DEFAULTS["rail_widths"])
+        body.setSizes(rails + [max(400, self.width() - sum(rails))])
+        body.splitterMoved.connect(lambda *_: self.save_timer.start())
+        outer.addWidget(body, 1)
 
-    def column(self, body, name, caption, width):
+    def save_rails(self):
+        self.cfg["rail_widths"] = self.splitter.sizes()[:2]
+        settings.save(self.cfg)
+
+    def column(self, body, name, caption):
         inner = QWidget()
         inner.setObjectName(name)
         lay = QVBoxLayout(inner)
@@ -534,11 +661,10 @@ class Window(QWidget):
         scroll = QScrollArea()
         scroll.setWidget(inner)
         scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(width)
+        scroll.setMinimumWidth(RAIL_MIN)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         body.addWidget(scroll)
-        body.addWidget(self.line(vertical=True))
         return lay
 
     def open_log(self):
@@ -582,10 +708,10 @@ class Window(QWidget):
                     self.logged.add(key)
                     settings.log(f"{self.folder['name']} / {stem} / {step}\n{payload['trace']}")
 
-    def line(self, vertical=False):
+    def line(self):
         frame = QFrame()
         frame.setObjectName("sep")
-        frame.setFixedWidth(1) if vertical else frame.setFixedHeight(1)
+        frame.setFixedHeight(1)
         return frame
 
     @property
@@ -640,6 +766,10 @@ class Window(QWidget):
 
     @Slot(int, str, object, str)
     def call_done(self, token, kind, payload, error):
+        if kind == "detail":
+            if token == self.detail_token and not error:
+                self.show_detail(payload)
+            return
         if token != self.token and kind != "mark":
             return
         if error:
@@ -676,15 +806,10 @@ class Window(QWidget):
             self.refresh()
         elif kind == "stop":
             self.set_status("wird angehalten …")
-        elif kind.startswith("preview:"):
-            side = kind.split(":", 1)[1]
-            png = payload.get("png")
-            if not png:
-                self.panes[side].show_image(None)
-                return
-            target = self.cache / f"{self.folder['name']}_{self.stem}_{self.step}_{side}.png"
-            target.write_bytes(base64.b64decode(png))
-            self.panes[side].show_image(target)
+        elif kind == "preview":
+            if all(payload[side].get("png") for side in SIDES):
+                self.preview_cache().write_text(json.dumps(payload))
+            self.show_view(payload)
 
     def step_states(self):
         return self.state["steps"] if self.state else {}
@@ -723,14 +848,140 @@ class Window(QWidget):
         self.refresh()
         self.load_previews()
 
-    def zoom_both(self, factor):
-        for pane in self.panes.values():
-            pane.scale(factor, factor)
+    def view_moved(self, source):
+        if self.syncing or not self.view or not self.view.get("extent"):
+            return
+        self.syncing = True
+        self.copy_view(source)
+        self.syncing = False
+        self.detail_timer.start()
 
-    def sync_scroll(self):
-        a, b = self.panes["before"], self.panes["after"]
-        b.horizontalScrollBar().setValue(a.horizontalScrollBar().value())
-        b.verticalScrollBar().setValue(a.verticalScrollBar().value())
+    def copy_view(self, source):
+        center = source.mapToScene(source.viewport().rect().center())
+        for pane in self.panes.values():
+            if pane is not source:
+                pane.setTransform(source.transform())
+                pane.centerOn(center)
+
+    def fit_panes(self):
+        self.syncing = True
+        for pane in self.panes.values():
+            pane.fit()
+        if self.view and self.view.get("extent"):
+            self.copy_view(min(self.panes.values(), key=lambda pane: pane.transform().m11()))
+        self.syncing = False
+
+    def view_key_now(self):
+        return (self.folder["name"], self.stem, self.step, int(self.cfg["preview_px"]))
+
+    def preview_cache(self):
+        name, stem, step, px = self.view_key_now()
+        return self.cache / f"{name}_{stem}_{step}_{px}.json"
+
+    def to_scene(self, x, y):
+        left, bottom, right, top = self.view["extent"]
+        w, h = self.view["size"]
+        return (x - left) / (right - left) * w, (top - y) / (top - bottom) * h
+
+    def to_geo(self, rect):
+        left, bottom, right, top = self.view["extent"]
+        w, h = self.view["size"]
+        sx, sy = (right - left) / w, (top - bottom) / h
+        return [left + rect.left() * sx, top - rect.bottom() * sy, left + rect.right() * sx, top - rect.top() * sy]
+
+    def line_items(self, layers):
+        items = []
+        if not self.view or not self.view.get("extent"):
+            return items
+        left, bottom, right, top = self.view["extent"]
+        w, h = self.view["size"]
+        sx, sy = w / (right - left), h / (top - bottom)
+        for layer in layers:
+            xy = array("f")
+            xy.frombytes(base64.b64decode(layer["xy"]))
+            ox, oy = self.to_scene(*layer["origin"])
+            path = QPainterPath()
+            i = 0
+            for n in layer["sizes"]:
+                # one call per ring: thousands of lineTo calls corrupt None's refcount in PySide6 6.12 on Python 3.11
+                path.addPolygon(QPolygonF([QPointF(ox + xy[2 * k] * sx, oy + xy[2 * k + 1] * sy)
+                                           for k in range(i, i + n)]))
+                i += n
+            color, width, dash, z = LINE_STYLES[layer["style"]]
+            pen = QPen(QColor(color), width, dash)
+            pen.setCosmetic(True)
+            item = QGraphicsPathItem(path)
+            item.setPen(pen)
+            item.setZValue(z)
+            items.append(item)
+        return items
+
+    def show_view(self, view):
+        key = self.view_key_now()
+        had = any(pane.has_image() for pane in self.panes.values())
+        fresh = key != self.view_key or not had
+        self.view, self.view_key = view, key
+        self.detail_token += 1
+        self.detail_window = None
+        self.side_notes = {}
+        self.syncing = True
+        for side in SIDES:
+            pix = QPixmap()
+            if view[side].get("png"):
+                pix.loadFromData(base64.b64decode(view[side]["png"]))
+            self.panes[side].show_base(pix)
+            if not pix.isNull():
+                view["size"] = (pix.width(), pix.height())
+            self.side_notes[side] = view[side].get("note", "")
+        for side in SIDES:
+            self.panes[side].set_lines("base", self.line_items(view[side].get("lines", [])))
+        self.syncing = False
+        if fresh:
+            self.fit_panes()
+        self.update_notes()
+        self.detail_timer.start()
+
+    def request_detail(self):
+        pane = self.panes["before"] if self.panes["before"].has_image() else self.panes["after"]
+        if not self.view or not self.view.get("extent") or not pane.has_image():
+            return
+        if pane.transform().m11() <= 1.0:
+            if self.detail_window:
+                self.detail_window = None
+                for p in self.panes.values():
+                    p.show_detail(QPixmap(), QRectF())
+            return
+        rect = pane.visible()
+        if rect.isEmpty():
+            return
+        window = [round(v, 3) for v in self.to_geo(rect)]
+        if window == self.detail_window:
+            return
+        self.detail_window = window
+        self.detail_token += 1
+        self.pool.start(CallJob(self.detail_token, "detail", self.cfg, "preview", self.signals,
+                                folder=self.folder["name"], stem=self.stem, step=self.step,
+                                window=",".join(f"{v:.3f}" for v in window)))
+
+    def show_detail(self, payload):
+        if not payload.get("extent") or not self.view:
+            return
+        x0, y0, x1, y1 = payload["extent"]
+        left, top = self.to_scene(x0, y1)
+        right, bottom = self.to_scene(x1, y0)
+        rect = QRectF(left, top, right - left, bottom - top)
+        for side in SIDES:
+            pix = QPixmap()
+            if payload[side].get("png"):
+                pix.loadFromData(base64.b64decode(payload[side]["png"]))
+            self.panes[side].show_detail(pix, rect)
+            self.panes[side].set_lines("detail", self.line_items(payload[side].get("lines", [])))
+
+    def update_notes(self):
+        payload = self.payload() if self.folders and self.steps else None
+        for side in SIDES:
+            note = self.side_notes.get(side) or (payload[side] if payload else "")
+            self.pane_notes[side].set_full(note)
 
     def clear(self, layout, keep):
         while layout.count() > keep:
@@ -754,7 +1005,7 @@ class Window(QWidget):
                 rights.append((f"{s['issues']} !", "flag"))
             if s["bad"]:
                 rights.append((f"{s['bad']} ✗", "flag"))
-            row = Row(folder["name"], "folderName", rights, 230 - 40 - 34 * len(rights))
+            row = Row(folder["name"], "folderName", rights)
             self.add_row(self.folder_layout, row, index == self.folder_index,
                          lambda i=index: self.pick_folder(i))
 
@@ -779,7 +1030,7 @@ class Window(QWidget):
             rights = [self.file_status(stem)]
             if mark:
                 rights.append(("✓", "ok") if mark == "ok" else ("✗", "flag"))
-            row = Row(self.raster_name(index), "fileName", rights, 270 - 40 - 70 - 16 * (len(rights) - 1))
+            row = Row(self.raster_name(index), "fileName", rights)
             self.add_row(self.file_layout, row, index == self.raster_index,
                          lambda i=index: self.pick_raster(i))
 
@@ -841,6 +1092,8 @@ class Window(QWidget):
         self.build_tabs()
         self.update_marks()
         running = self.thread is not None
+        self.all_btn.setEnabled(not running and bool(self.folders) and bool(self.steps))
+        self.all_fresh.setEnabled(not running)
         if not self.folders or not self.steps:
             self.title.setText("Keine Verbindung" if not settings.configured(self.cfg) else "Keine Ordner")
             self.how.setText("Über „Verbindung“ Serverskript und Datenordner eintragen.")
@@ -856,8 +1109,7 @@ class Window(QWidget):
         self.counter.setText(f"{self.raster_index + 1} / {len(self.folder['rasters'])}")
         payload = self.payload()
         self.build_gauges(payload)
-        for side in ("before", "after"):
-            self.pane_notes[side].setText(payload[side] if payload else "")
+        self.update_notes()
         state = self.step_states().get(key)
         if running:
             self.go.setText("anhalten")
@@ -872,26 +1124,28 @@ class Window(QWidget):
         self.update_copy()
 
     def load_previews(self):
-        self.token += 1
-        token = self.token
-        for side in ("before", "after"):
-            cached = self.cache / f"{self.folder['name']}_{self.stem}_{self.step}_{side}.png"
-            if cached.exists():
-                self.panes[side].show_image(cached)
-                continue
-            self.panes[side].show_image(None)
-            self.pool.start(CallJob(token, f"preview:{side}", self.cfg, "preview",
-                                    self.signals, folder=self.folder["name"], stem=self.stem,
-                                    step=self.step, side=side))
+        cached = self.preview_cache()
+        if cached.exists():
+            self.token += 1
+            self.show_view(json.loads(cached.read_text()))
+            return
+        if self.view_key != self.view_key_now():
+            self.view, self.side_notes = None, {}
+            self.detail_token += 1
+            for pane in self.panes.values():
+                pane.show_base(QPixmap())
+            self.update_notes()
+        self.ask("preview", "preview", folder=self.folder["name"], stem=self.stem, step=self.step)
 
-    def drop_cache(self, from_index):
+    def drop_cache(self, name, from_index):
         keys = [k for k, _, _ in self.steps[from_index:]]
-        for path in self.cache.glob(f"{self.folder['name']}_*"):
+        for path in self.cache.glob(f"{name}_*"):
             if any(f"_{key}_" in path.name for key in keys):
                 path.unlink()
 
     def go_clicked(self):
         if self.thread:
+            self.worker.cancelled = True
             self.ask("stop", "stop", folder=self.worker.folder)
         else:
             self.run_folder()
@@ -908,24 +1162,46 @@ class Window(QWidget):
     def start(self, steps, fresh, attach=False):
         order = [k for k, _, _ in self.steps]
         if fresh:
-            self.drop_cache(min(order.index(s) for s in steps))
+            self.drop_cache(self.folder["name"], min(order.index(s) for s in steps))
+        self.launch(Worker(self.cfg, [self.folder["name"]], steps, self.labels, fresh, attach))
+
+    def run_all(self):
+        fresh = self.all_fresh.isChecked()
+        names = [f["name"] for f in self.folders]
+        if fresh:
+            for name in names:
+                self.drop_cache(name, 0)
+        self.launch(Worker(self.cfg, names, [k for k, _, _ in self.steps], self.labels, fresh, False,
+                           batch=True))
+
+    def launch(self, worker):
         self.thread = QThread()
-        self.worker = Worker(self.cfg, self.folder["name"], steps, self.labels, fresh, attach)
+        self.worker = worker
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.set_status)
         self.worker.step_done.connect(self.on_step_done)
+        self.worker.folder_done.connect(self.on_folder_done)
         self.worker.failed.connect(self.on_failed)
         self.worker.finished.connect(self.on_finished)
         self.thread.start()
         self.refresh()
 
-    @Slot(str, bool)
-    def on_step_done(self, step, flagged):
+    @Slot(str, str, bool)
+    def on_step_done(self, folder, step, flagged):
+        if not self.folder or folder != self.folder["name"]:
+            return
         self.step_index = [k for k, _, _ in self.steps].index(step)
-        if flagged:
+        if flagged and not self.worker.batch:
             self.set_status("Prüfung schlägt an – weiter erst nach Klärung")
         self.request_state()
+
+    @Slot(str, object)
+    def on_folder_done(self, name, summary):
+        for folder in self.folders:
+            if folder["name"] == name:
+                folder["summary"] = summary
+        self.build_folders()
 
     @Slot(str, str)
     def on_failed(self, step, message):
@@ -938,6 +1214,14 @@ class Window(QWidget):
 
     @Slot()
     def on_finished(self):
+        if self.worker.batch:
+            errors = ", ".join(self.worker.error_folders)
+            if self.worker.cancelled:
+                self.set_status("alle Ordner: angehalten")
+            else:
+                self.set_status(f"alle Ordner durch, Fehler in: {errors}" if errors else "alle Ordner durch")
+            self.stop(keep_message=True)
+            return
         self.stop(keep_message=self.progress.text().startswith("Prüfung"))
 
     def stop(self, keep_message=False):

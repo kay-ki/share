@@ -1,5 +1,4 @@
 import argparse
-import base64
 import json
 import os
 import re
@@ -214,13 +213,16 @@ def run_raster(step, raster, work, stem, p):
         return steps.polygonize(work, stem, p["connectivity"])
     if step == "holes":
         return steps.close_holes(work, stem, p["min_hole_area"])
-    return steps.smooth(work, stem, p["max_deviation"], p["chaikin_iterations"])
+    return steps.smooth(work, stem, p["max_deviation"], p["chaikin_iterations"],
+                        p.get("max_deviation_peak") or 3 * p["max_deviation"],
+                        p.get("segment_length") or 2 * p["max_deviation"])
 
 
 def run_step(folder, rasters, work, out_root, step, p, progress):
     if step == "merge":
         try:
-            payload = steps.merge(work, out_root, folder.name, [s for _, s in rasters], p["folder_pattern"])
+            payload = steps.merge(work, out_root, folder.name, [s for _, s in rasters], p["folder_pattern"],
+                                  p["min_hole_area"])
         except Exception as exc:
             payload = error_payload(exc)
             log_failure(step, steps.FOLDER_STEM, payload)
@@ -261,7 +263,8 @@ def cmd_start(args):
     work.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "-u", str(Path(__file__).resolve()), "job", "--data", args.data,
            "--out", args.out, "--folder", args.folder, "--step", args.step,
-           "--params", json.dumps(args.params)] + (["--fresh"] if args.fresh else [])
+           "--params", json.dumps(args.params)] + (["--fresh"] if args.fresh else []) \
+        + (["--through"] if args.through else [])
     with open(work / "job.log", "a") as log:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                 start_new_session=True, env={**os.environ, **THREAD_ENV})
@@ -296,8 +299,9 @@ def cmd_job(args):
             flagged = run_step(folder, rasters, work, out_root, step, args.params, progress)
             job["done"].append(step)
             if flagged:
-                job["flag"] = step
-                break
+                job["flag"] = job["flag"] or step
+                if not args.through:
+                    break
     except Exception as exc:
         job["error"] = f"{type(exc).__name__}: {exc}"
         job["trace"] = traceback.format_exc()
@@ -323,14 +327,13 @@ def cmd_stop(args):
 def cmd_preview(args):
     _, rasters, work, _ = open_folder(args)
     source = next((str(r) for r, stem in rasters if stem == args.stem), None)
+    window = [float(v) for v in args.window.split(",")] if args.window else None
     try:
-        path = render.render(work, [s for _, s in rasters], args.stem, args.step, args.side,
-                             int(args.params.get("preview_px", 1000)), source)
+        return render.preview(work, [s for _, s in rasters], args.stem, args.step,
+                              int(args.params.get("preview_px", 1000)), source, window)
     except Exception as exc:
-        return {"png": None, "note": f"{type(exc).__name__}: {exc}"}
-    if path is None:
-        return {"png": None, "note": "nichts zu zeigen"}
-    return {"png": base64.b64encode(Path(path).read_bytes()).decode("ascii")}
+        note = {"png": None, "note": f"{type(exc).__name__}: {exc}"}
+        return {"extent": None, "before": note, "after": note}
 
 
 COMMANDS = {"discover": cmd_discover, "state": cmd_state, "start": cmd_start, "job": cmd_job,
@@ -345,10 +348,11 @@ def main():
     parser.add_argument("--folder", default="")
     parser.add_argument("--stem", default="")
     parser.add_argument("--step", default="")
-    parser.add_argument("--side", default="")
+    parser.add_argument("--window", default="")
     parser.add_argument("--params", default="{}")
     parser.add_argument("--value", default="")
     parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--through", action="store_true")
     args = parser.parse_args()
     args.params = json.loads(args.params)
     try:

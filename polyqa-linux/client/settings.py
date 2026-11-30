@@ -14,6 +14,8 @@ DEFAULTS = {
     "target_res": 1.0,
     "min_hole_area": 4000.0,
     "max_deviation": 3.0,
+    "max_deviation_peak": 9.0,
+    "segment_length": 6.0,
     "chaikin_iterations": 2,
     "connectivity": 4,
     "nodata_fallback": None,
@@ -22,11 +24,13 @@ DEFAULTS = {
     "blacklist": ["(^|/)processed/"],
     "folder_pattern": "(?P<urheber>[^_]+)_(?P<fahrt>[^_]+)_(?P<datum>[0-9]{4,8})",
     "preview_px": 1000,
+    "rail_widths": [230, 270],
 }
 
-PARAM_KEYS = ["target_res", "min_hole_area", "max_deviation", "chaikin_iterations",
+PARAM_KEYS = ["target_res", "min_hole_area", "max_deviation", "max_deviation_peak", "segment_length",
+              "chaikin_iterations",
               "connectivity", "nodata_fallback", "crs_fallback", "ram_limit_gb", "blacklist", "folder_pattern", "preview_px"]
-NUMERIC = {"target_res", "min_hole_area", "max_deviation"}
+NUMERIC = {"target_res", "min_hole_area", "max_deviation", "max_deviation_peak", "segment_length"}
 INTEGER = {"chaikin_iterations", "connectivity", "preview_px"}
 
 

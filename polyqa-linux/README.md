@@ -77,11 +77,28 @@ dem es läuft. So lässt sich die Oberfläche direkt auf dem Server starten und 
 
     sudo apt install /opt/polyqa/debian12/gui/*.deb
     python3 -m venv ~/polyqa-venv
-    ~/polyqa-venv/bin/pip install --no-index --find-links /opt/polyqa/debian12/wheels PySide6_Essentials
+    ~/polyqa-venv/bin/pip install --no-index --find-links /opt/polyqa/debian12/wheels "PySide6_Essentials==6.11.0"
     scp -r client benutzer@server:/opt/polyqa/      # vom eigenen Rechner aus
+
+Nicht PySide6 6.12 unter Python 3.11: Diese Version zählt bei jedem Qt-Aufruf die
+Referenzen auf `None` falsch herunter, nach ein paar tausend Klicks stürzt die
+Oberfläche ab („Fatal Python error: none_dealloc“). Der Befehl oben stuft ein
+bestehendes venv auch auf 6.11.0 zurück.
 
 Dann von Windows: `ssh -X benutzer@server /opt/polyqa/polyqa`.
 Über die Leitung gehen dabei Bildschirminhalte statt PNGs, das ist spürbar zäher.
+
+### Aktualisieren ohne git
+
+Holt nur den Ordner `polyqa-linux` aus dem share-Repo und legt ihn über den
+bestehenden (Symlinks und Ausführrechte bleiben, `~/.polyqa.json` bleibt):
+
+    curl -L https://codeload.github.com/kay-ki/share/tar.gz/main \
+      | sudo tar -xz -C /opt/polyqa --strip-components=2 share-main/polyqa-linux
+
+Ohne Internet auf dem Server: dieselbe Adresse im Browser laden, die Datei
+`share-main.tar.gz` hinüberkopieren und `sudo tar -xzf share-main.tar.gz -C /opt/polyqa
+--strip-components=2 share-main/polyqa-linux`.
 
 ### Starten mit Doppelklick (Desktop auf dem Server, z. B. XFCE)
 
@@ -132,7 +149,17 @@ Rasterschritte hinter sich haben (`3/12`), dazu in Rot die Zahl der Raster mit
 Prüfung oder Fehler (`2 !`) und der als falsch markierten (`1 ✗`). Hinter jeder
 Datei steht ihr Stand: `offen`, `2/6`, `fertig`, `Prüfung` oder `Fehler`, dahinter
 die Markierung. Die Reiter zeigen den Stand der gewählten Datei: grau erledigt,
-rot Prüfung.
+rot Prüfung. Die Grenzen zwischen Ordner-Leiste, Datei-Leiste und Bildern lassen
+sich ziehen, die Breiten merkt sich `~/.polyqa.json`.
+
+Vorher und nachher zeigen immer denselben Ausschnitt im selben Maßstab. Zoomen
+(Mausrad) und Ziehen in einem Bild bewegt das andere mit. Wer weiter hineinzoomt,
+als das Übersichtsbild Pixel hat, bekommt nach einer knappen halben Sekunde den
+sichtbaren Ausschnitt in voller Schärfe nachgeladen, für beide Seiten gleich.
+Umrisse sind Linien, keine Pixel, und bleiben bei jedem Zoom gleich dünn; bei
+„Löcher schließen“ und „Glätten“ steht im Nachher-Bild der vorherige Umriss
+gestrichelt darunter. Über 200 000 Eckpunkten kommen die Linien nur für den
+sichtbaren Ausschnitt.
 
 Mit „✓ passt“ und „✗ passt nicht“ über den Bildern lässt sich jede Datei von Hand
 abhaken; noch einmal klicken nimmt die Markierung zurück. Die Markierungen liegen
@@ -144,6 +171,11 @@ eine Prüfung anschlägt; die Ansicht springt dabei auf den jeweils fertigen
 Schritt. Danach heißt der Knopf „trotzdem weiterrechnen". „nur diesen Schritt"
 rechnet einen Schritt für alle Raster neu, dann werden auch alle Bilder ab diesem
 Schritt neu gezeichnet.
+
+„alle Ordner rechnen“ oben rechnet die Ordner nacheinander durch und bleibt bei
+Prüfungen nicht stehen; Fehler in einem Ordner werden am Ende genannt, der Rest
+läuft weiter. Ohne Haken bei „neu rechnen“ nur offene Schritte, fertige Ordner
+werden übersprungen; mit Haken alles neu.
 
 Gerechnet wird als eigener Prozess auf dem Server, nicht in der ssh-Sitzung. Die
 Oberfläche startet ihn und fragt alle drei Sekunden den Stand ab. Bricht die
@@ -168,14 +200,15 @@ Was unter „Ausschließen“ passt, bleibt liegen, voreingestellt `processed/`.
 | Maske | gültige Pixel gegen NoData, blockweise | gültiger Anteil, NoData-Wert, Werte mit über 5 % Anteil |
 | Polygonisieren | GDALPolygonize, blockweise, ein Feature je Raster | Fläche ÷ Pixelfläche, Fläche außerhalb des Rasters, Mitte in WGS 84 |
 | Löcher schließen | Innenringe unter der Mindestfläche fallen weg | kleinstes Loch danach, geschlossene Löcher, Flächenzuwachs |
-| Glätten | Douglas-Peucker mit Bisektion im Abweichungsbudget, dann Chaikin | größte Abweichung, Ecken mit 90 Grad, Geometrie gültig |
-| Merge und GPKG | ein Layer je Ordner mit Attributen aus dem Ordnernamen | Features, CRS im Ordner, Attribute |
+| Glätten | Douglas-Peucker mit Bisektion im Abweichungsbudget, dann Chaikin | Abweichung 99 % und Spitze, Ecken mit 90 Grad, Ringe mit Douglas-Wert unter 1 m, Geometrie gültig |
+| Merge und GPKG | Raster des Ordners vereinigt, danach Löcher erneut geschlossen, Attribute aus dem Ordnernamen | Raster im Ordner, CRS, Attribute, Überlappung, Löcher nach dem Vereinigen |
 
 Downscale steht vor Graustufen, weil nearest neighbour nur Pixel auswählt und
 Graustufen je Pixel rechnet: Das Ergebnis ist dasselbe, aber es entsteht keine
 Graustufen-Kopie in voller Auflösung. Vorhandene Übersichten (`.ovr`) nutzt nur
 die Vorschau, nie die Rechnung, weil gemittelte Übersichten NoData in die Ränder
-mischen.
+mischen. Die Vorschau mittelt beim Verkleinern (Masken nicht), damit das Bild ruhig
+bleibt.
 
 NoData kommt aus der Datei, aus dem Alphakanal oder, wenn beides fehlt, aus
 „NoData-Ersatz“. Ein RGB-Pixel ist nur dann NoData, wenn alle drei Bänder den
@@ -185,14 +218,19 @@ werden; wie viele das waren, zeigt „Grau = NoData, verschoben“. Echte
 NoData-Flecken mitten im Bild werden zu Löchern, die kleinen schließt der
 nächste Schritt.
 
-Glätten sucht je Ring den größten Douglas-Wert, bei dem das Ergebnis nach Chaikin
-noch im Abweichungsbudget liegt. Lange gerade Kanten werden vorher unterteilt, sonst
-schneidet Chaikin spitze Ecken über das Budget hinaus ab. Passt ein Ring auch so
-nicht, wird es mit weniger Chaikin-Durchläufen versucht, erst danach bleibt er
-ungeglättet und zählt unter „Geometrie gültig“ als „ungeglättet“. Der Schritt
-schlägt an, wenn das Budget gerissen ist, die Geometrie ungültig ist oder nach dem
-Glätten noch über 20 % der Ecken bei 90 Grad liegen. Dann Parameter ändern und
-„nur diesen Schritt“.
+Glätten sucht je Ring den größten Douglas-Wert zwischen Pixelgröße und
+„Größte Abweichung“, bei dem das Ergebnis nach Chaikin noch im Budget liegt:
+99 % der Linie höchstens „Größte Abweichung“ vom Pixelumriss entfernt, keine Stelle
+weiter als „Ausreißer-Grenze“. So hält eine einzelne Nadel oder Kerbe nicht mehr den
+ganzen Ring treppig. Lange gerade Kanten werden vorher in Stücke von
+„Stützpunktabstand“ geteilt, sonst schneidet Chaikin spitze Ecken über das Budget
+hinaus ab. Passt ein Ring auch so nicht, wird es mit weniger Chaikin-Durchläufen
+versucht, erst danach bleibt er ungeglättet und zählt unter „Geometrie gültig“ als
+„ungeglättet“. „Ringe mit Douglas-Wert unter 1 m“ zeigt, wie viele Ringe kaum
+vereinfacht werden konnten; in der Zeile über dem Nachher-Bild steht der Ring mit
+den meisten 90-Grad-Ecken. Der Schritt schlägt an, wenn das Budget gerissen ist,
+die Geometrie ungültig ist oder nach dem Glätten noch über 20 % der Ecken bei
+90 Grad liegen. Dann Parameter ändern und „nur diesen Schritt“.
 
 Die wichtigste Zahl ist **Fläche ÷ Pixelfläche**: Sie muss bei 1,00 liegen. Ein
 Wert wie 0,38 heißt, dass die Maske invertiert ist oder das falsche Band
@@ -241,5 +279,5 @@ anderen Schritte lesen und schreiben in Streifen von 256 Zeilen.
 ## Verbindung
 
 Jeder Aufruf ist eine eigene SSH-Sitzung; der Windows-OpenSSH-Client kann keine
-Verbindungen bündeln. Ein Vorschaubild kostet etwa eine halbe Sekunde, die
+Verbindungen bündeln. Eine Vorschau (beide Seiten in einem Aufruf) kostet etwa eine halbe Sekunde, die
 Standabfrage während des Rechnens ebenso.
