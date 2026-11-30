@@ -32,6 +32,10 @@ DEV_QUANTILE = 99
 SEARCH_PRECISION = 0.05
 LOW_TOL = 1.0
 WORST_MIN_VERTICES = 20
+SPOT_COUNT = 10
+SPOT_SPACING = 20
+SPOT_CANDIDATES = 5000
+TRIAL_MARGIN = 0.25
 
 
 def de(x, digits=3):
@@ -413,7 +417,8 @@ def segment_tree(ring):
 
 
 def distances(points_of, tree):
-    _, dist = tree.query_nearest(shapely.points(np.asarray(points_of.coords)), return_distance=True)
+    _, dist = tree.query_nearest(shapely.points(np.asarray(points_of.coords)), return_distance=True,
+                                 all_matches=False)
     return dist
 
 
@@ -472,9 +477,14 @@ def rings(poly):
 
 
 def right_angles(ring):
-    p = np.asarray(ring.coords[:-1])
+    p, hits = right_angle_mask(ring)
+    return int(hits.sum()), len(p)
+
+
+def right_angle_mask(ring):
+    p = np.asarray(ring.coords[:-1])[:, :2]
     if len(p) < 3:
-        return 0, 0
+        return p, np.zeros(len(p), dtype=bool)
     a = np.roll(p, 1, axis=0) - p
     b = np.roll(p, -1, axis=0) - p
     na, nb = np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1)
@@ -482,7 +492,7 @@ def right_angles(ring):
     cos = np.zeros(len(p))
     cos[ok] = (a[ok, 0] * b[ok, 0] + a[ok, 1] * b[ok, 1]) / (na[ok] * nb[ok])
     ang = np.degrees(np.arccos(np.clip(cos, -1, 1)))
-    return int((np.abs(ang - 90) < 5).sum()), len(p)
+    return p, np.abs(ang - 90) < 5
 
 
 def right_angle_share(geom):
@@ -497,8 +507,42 @@ def worst_ring(geom):
         for j, ring in enumerate(rings(poly)):
             hits, total = right_angles(ring)
             if total >= WORST_MIN_VERTICES and (worst is None or hits / total > worst[0]):
-                worst = (hits / total * 100, f"Teil {i + 1} außen" if j == 0 else f"Teil {i + 1} Loch {j}")
+                worst = (hits / total * 100, f"Teil {i + 1} außen" if j == 0 else f"Teil {i + 1} Loch {j}", ring)
     return worst
+
+
+def corner_spot(ring):
+    p, hits = right_angle_mask(ring)
+    pick = p[hits] if hits.any() else p
+    x, y = pick[len(pick) // 2]
+    return {"x": float(x), "y": float(y)}
+
+
+def deviation_points(original, cand):
+    points = np.concatenate([np.asarray(original.coords)[:, :2], np.asarray(cand.coords)[:, :2]])
+    return points, deviation(original, cand)
+
+
+def far_spots(points, dist, spacing):
+    picked = []
+    for i in np.argsort(dist)[::-1][:SPOT_CANDIDATES]:
+        if len(picked) == SPOT_COUNT or dist[i] <= 0:
+            break
+        if all(np.hypot(*(points[i] - points[j])) >= spacing for j in picked):
+            picked.append(i)
+    return [{"x": float(points[i][0]), "y": float(points[i][1]), "dev": float(dist[i])} for i in picked]
+
+
+def smooth_hint(stairs, quantile, top, valid, max_deviation, peak):
+    if not valid:
+        return "Geometrie ungültig: Abweichung senken"
+    if stairs:
+        return "Treppen bleiben: Abweichung erhöhen"
+    if quantile > max_deviation:
+        return "Linie zu weit weg: Abweichung senken"
+    if top > peak:
+        return "Einzelne Ausreißer: Stellen ansehen, passt es, Ausreißer-Grenze erhöhen"
+    return ""
 
 
 def vertex_count(geom):
@@ -531,9 +575,10 @@ def smooth(work, stem, max_deviation, iterations, peak, segment):
         new = as_multi(unary_union(result))
     out_path = str(step_output(work, "smooth", stem))
     write_geometry(out_path, stem, srs, new, {"raster": stem})
-    dists = [deviation(a, b) for old, cur, ring_tols in zip(geom.geoms, result, tols)
+    pairs = [deviation_points(a, b) for old, cur, ring_tols in zip(geom.geoms, result, tols)
              for a, b, tol in zip(rings(old), rings(cur), ring_tols) if tol is not None]
-    dist = np.concatenate(dists) if dists else np.zeros(1)
+    points = np.concatenate([p for p, _ in pairs]) if pairs else np.zeros((1, 2))
+    dist = np.concatenate([d for _, d in pairs]) if pairs else np.zeros(1)
     quantile, top = float(np.percentile(dist, DEV_QUANTILE)), float(dist.max())
     flat = [tol for ring_tols in tols for tol in ring_tols]
     reverted = flat.count(None)
@@ -554,7 +599,36 @@ def smooth(work, stem, max_deviation, iterations, peak, segment):
     if worst:
         after += f", am eckigsten {worst[1]} mit {de(worst[0], 0)} % 90-Grad-Ecken"
     return {"path": out_path, "flag": off or not new.is_valid or stairs, "gauges": gauges,
-            "before": f"Treppenkanten, {vertex_count(geom)} Ecken", "after": after}
+            "before": f"Treppenkanten, {vertex_count(geom)} Ecken", "after": after,
+            "spots": far_spots(points, dist, SPOT_SPACING * max_deviation),
+            "corner": corner_spot(worst[2]) if worst else None,
+            "hint": smooth_hint(stairs, quantile, top, new.is_valid, max_deviation, peak)}
+
+
+def smooth_trial(work, stem, window, max_deviation, iterations, peak, segment):
+    geom, _ = read_geometry(result_path(work, stem, "holes"))
+    floor = (read_metrics(work, stem).get("mask") or {}).get("px_area", 0.0) ** 0.5
+    x0, y0, x1, y1 = window
+    # smoothing near the cut edges is distorted; the margin keeps that outside the window
+    margin = max(x1 - x0, y1 - y0) * TRIAL_MARGIN + SPOT_SPACING * max_deviation
+    cut = as_multi(shapely.clip_by_rect(geom, x0 - margin, y0 - margin, x1 + margin, y1 + margin))
+    lines, points, dists = [], [], []
+    for poly in cut.geoms:
+        for ring in rings(poly):
+            cand, tol = smooth_ring(ring, max_deviation, peak, segment, iterations, floor)
+            lines.append(shapely.LineString(cand.coords))
+            if tol is not None:
+                p, d = deviation_points(ring, cand)
+                points.append(p)
+                dists.append(d)
+    clipped = shapely.clip_by_rect(shapely.MultiLineString(lines), *window) if lines else shapely.MultiLineString()
+    if not dists:
+        return clipped, None, None
+    p, d = np.concatenate(points), np.concatenate(dists)
+    inside = d[(p[:, 0] >= x0) & (p[:, 0] <= x1) & (p[:, 1] >= y0) & (p[:, 1] <= y1)]
+    if not len(inside):
+        return clipped, None, None
+    return clipped, float(np.percentile(inside, DEV_QUANTILE)), float(inside.max())
 
 
 def folder_attributes(folder_name, pattern):

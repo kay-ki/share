@@ -44,24 +44,34 @@ def with_stems(folder, files):
     return [(f, f"{n}_{f.suffix.lower()[1:]}" if n in dupes else n) for f, n in zip(files, names)]
 
 
+SKIP_DIRS = {"polyqa_work", "polyqa_out"}
+
+
+def folder_rasters(data, d, patterns):
+    files = [f for f in sorted(d.rglob("*"))
+             if f.suffix.lower() in RASTER_SUFFIXES and f.is_file()
+             and not any(p.search(str(f.relative_to(data))) for p in patterns)]
+    return with_stems(d, files)
+
+
 def collect(data, blacklist):
     patterns = [re.compile(p) for p in blacklist]
-    work, out = data / "polyqa_work", data / "polyqa_out"
     folders = []
-    for d in sorted(p for p in data.iterdir() if p.is_dir() and p not in (work, out)):
-        files = [f for f in sorted(d.rglob("*"))
-                 if f.is_file() and f.suffix.lower() in RASTER_SUFFIXES
-                 and not any(p.search(str(f.relative_to(data))) for p in patterns)]
-        if files:
-            folders.append((d, with_stems(d, files)))
+    for d in sorted(p for p in data.iterdir() if p.is_dir() and p.name not in SKIP_DIRS):
+        rasters = folder_rasters(data, d, patterns)
+        if rasters:
+            folders.append((d, rasters))
     return folders
 
 
 def find_folder(data, blacklist, name):
-    for d, rasters in collect(data, blacklist):
-        if d.name == name:
-            return d, rasters
-    raise RuntimeError(f"Ordner {name} nicht gefunden")
+    d = data / name
+    rasters = []
+    if name and d.parent == data and name not in SKIP_DIRS and d.is_dir():
+        rasters = folder_rasters(data, d, [re.compile(p) for p in blacklist])
+    if not rasters:
+        raise RuntimeError(f"Ordner {name} nicht gefunden")
+    return d, rasters
 
 
 def open_folder(args):
@@ -70,10 +80,14 @@ def open_folder(args):
     return folder, rasters, work_root / folder.name, out_root
 
 
-def step_state(work, step, stems):
+def all_metrics(work, stems):
+    return {s: steps.read_metrics(work, s) for s in [*stems, steps.FOLDER_STEM]}
+
+
+def step_state(metrics, step, stems):
     keys = [steps.FOLDER_STEM] if step == "merge" else stems
-    found = [steps.read_metrics(work, s).get(step) for s in keys]
-    if not all(found):
+    found = [metrics[s].get(step) for s in keys]
+    if not all(found) or any(m.get("trace") for m in found):
         return "offen"
     return "flag" if any(m.get("flag") for m in found) else "fertig"
 
@@ -127,11 +141,11 @@ def write_review(work, review):
     os.replace(tmp, review_file(work))
 
 
-def summary(work, stems):
+def summary(work, stems, metrics=None):
     review = read_review(work)
     done = issues = 0
     for stem in stems:
-        found = steps.read_metrics(work, stem)
+        found = metrics[stem] if metrics else steps.read_metrics(work, stem)
         done += all(k in found for k in RASTER_STEPS)
         issues += any(v.get("flag") for v in found.values())
     marks = [review.get(s) for s in stems]
@@ -145,6 +159,7 @@ def cmd_discover(args):
     for d, rasters in collect(data, args.params.get("blacklist", [])):
         stems = [stem for _, stem in rasters]
         folders.append({"name": d.name, "rasters": [str(r) for r, _ in rasters], "stems": stems,
+                        "sizes": [r.stat().st_size for r, _ in rasters],
                         "summary": summary(work_root / d.name, stems)})
     return {"steps": steps.STEPS, "folders": folders, "folder_stem": steps.FOLDER_STEM}
 
@@ -152,14 +167,13 @@ def cmd_discover(args):
 def cmd_state(args):
     _, rasters, work, _ = open_folder(args)
     stems = [stem for _, stem in rasters]
-    metrics = {}
-    for stem in [*stems, steps.FOLDER_STEM]:
-        payload = steps.read_metrics(work, stem)
-        metrics[stem] = {k: {f: v[f] for f in ("gauges", "before", "after", "flag", "trace") if f in v}
-                         for k, v in payload.items()}
-    return {"steps": {k: step_state(work, k, stems) for k in steps.STEP_KEYS},
+    found = all_metrics(work, stems)
+    fields = ("gauges", "before", "after", "flag", "trace", "seconds", "written", "spots", "corner", "hint")
+    metrics = {stem: {k: {f: v[f] for f in fields if f in v} for k, v in payload.items()}
+               for stem, payload in found.items()}
+    return {"steps": {k: step_state(found, k, stems) for k in steps.STEP_KEYS},
             "metrics": metrics, "job": job_status(work),
-            "review": read_review(work), "summary": summary(work, stems)}
+            "review": read_review(work), "summary": summary(work, stems, found)}
 
 
 def cmd_mark(args):
@@ -177,13 +191,12 @@ def cmd_mark(args):
 
 
 def clear_step(work, stems, step):
-    first = steps.STEP_KEYS.index(step)
-    for later in steps.STEP_KEYS[first:]:
-        for stem in [*stems, steps.FOLDER_STEM]:
-            render.clear(work, stem, later)
-    for stem in ([steps.FOLDER_STEM] if step == "merge" else stems):
+    later = steps.STEP_KEYS[steps.STEP_KEYS.index(step):]
+    for stem in [*stems, steps.FOLDER_STEM]:
+        for key in later:
+            render.clear(work, stem, key)
         payload = steps.read_metrics(work, stem)
-        if payload.pop(step, None) is not None:
+        if [k for k in later if payload.pop(k, None) is not None]:
             steps.store_metrics(work, stem, payload)
     if step != "merge":
         review = read_review(work)
@@ -213,31 +226,44 @@ def run_raster(step, raster, work, stem, p):
         return steps.polygonize(work, stem, p["connectivity"])
     if step == "holes":
         return steps.close_holes(work, stem, p["min_hole_area"])
-    return steps.smooth(work, stem, p["max_deviation"], p["chaikin_iterations"],
-                        p.get("max_deviation_peak") or 3 * p["max_deviation"],
-                        p.get("segment_length") or 2 * p["max_deviation"])
+    return steps.smooth(work, stem, *smooth_args(p))
+
+
+def smooth_args(p):
+    dev = float(p["max_deviation"])
+    return (dev, int(p["chaikin_iterations"]), float(p.get("max_deviation_peak") or 3 * dev),
+            float(p.get("segment_length") or 2 * dev))
+
+
+def stamped(payload, started):
+    now = time.time()
+    return {**payload, "seconds": round(now - started, 1), "written": now}
 
 
 def run_step(folder, rasters, work, out_root, step, p, progress):
     if step == "merge":
+        started = time.time()
         try:
             payload = steps.merge(work, out_root, folder.name, [s for _, s in rasters], p["folder_pattern"],
                                   p["min_hole_area"])
         except Exception as exc:
             payload = error_payload(exc)
             log_failure(step, steps.FOLDER_STEM, payload)
+        payload = stamped(payload, started)
         steps.write_metrics(work, steps.FOLDER_STEM, "merge", payload)
         return payload["flag"]
     flagged = False
     for i, (raster, stem) in enumerate(rasters):
         progress(i + 1, len(rasters), stem)
         done = steps.read_metrics(work, stem).get(step)
-        if done is None:
+        if done is None or done.get("trace"):
+            started = time.time()
             try:
                 done = run_raster(step, raster, work, stem, p)
             except Exception as exc:
                 done = error_payload(exc)
                 log_failure(step, stem, done)
+            done = stamped(done, started)
             steps.write_metrics(work, stem, step, done)
         flagged = flagged or done["flag"]
     return flagged
@@ -291,11 +317,12 @@ def cmd_job(args):
         write_job(work, job)
 
     try:
+        if args.fresh and job["steps"]:
+            # results of every later step stem from the old inputs; drop them now so no preview shows them mid-run
+            clear_step(work, stems, min(job["steps"], key=steps.STEP_KEYS.index))
         for step in job["steps"]:
             job.update({"step": step, "index": 0, "total": 0, "stem": ""})
             write_job(work, job)
-            if args.fresh:
-                clear_step(work, stems, step)
             flagged = run_step(folder, rasters, work, out_root, step, args.params, progress)
             job["done"].append(step)
             if flagged:
@@ -312,8 +339,22 @@ def cmd_job(args):
 
 
 def cmd_status(args):
+    _, rasters, work, _ = open_folder(args)
+    job = job_status(work)
+    if job and job["running"] and job["step"] in RASTER_STEPS:
+        found = [steps.read_metrics(work, s).get(job["step"]) for _, s in rasters]
+        seconds = [m["seconds"] for m in found if m and "seconds" in m and not m.get("trace")]
+        left = sum(1 for m in found if not m or m.get("trace"))
+        job["eta"] = sum(seconds) / len(seconds) * left if seconds else None
+    return {"job": job}
+
+
+def cmd_trial(args):
     _, _, work, _ = open_folder(args)
-    return {"job": job_status(work)}
+    window = [float(v) for v in args.window.split(",")]
+    dev, its, peak, segment = smooth_args(args.params)
+    geom, quantile, top = steps.smooth_trial(work, args.stem, window, dev, its, peak, segment)
+    return {"lines": [render.encode_lines("trial", geom, window)], "quantile": quantile, "peak": top}
 
 
 def cmd_stop(args):
@@ -337,7 +378,7 @@ def cmd_preview(args):
 
 
 COMMANDS = {"discover": cmd_discover, "state": cmd_state, "start": cmd_start, "job": cmd_job,
-            "status": cmd_status, "stop": cmd_stop, "preview": cmd_preview, "mark": cmd_mark}
+            "status": cmd_status, "stop": cmd_stop, "preview": cmd_preview, "mark": cmd_mark, "trial": cmd_trial}
 
 
 def main():

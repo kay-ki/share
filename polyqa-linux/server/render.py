@@ -30,6 +30,7 @@ VIEWS = {
 GEOMETRY_KINDS = {"outline", "closed", "smoothed"}
 BURN = {"before": (INK, 2), "after": (TEAL, 3)}
 VECTOR_LIMIT = 200_000
+SIMPLIFY_PX = 0.5
 
 
 def fit(width, height, px):
@@ -156,13 +157,12 @@ def line_layers(data, step, side):
     return [(style, read_geometry(path)[0]) for style, path in layers]
 
 
-def pick_lines(geoms, extent, window):
-    total = sum(shapely.get_num_coordinates(g) for _, g in geoms)
-    if total <= VECTOR_LIMIT:
-        return ([(style, g.boundary) for style, g in geoms] if window is None else []), False
-    clipped = [(style, shapely.clip_by_rect(g.boundary, *extent)) for style, g in geoms]
-    if window is not None and sum(shapely.get_num_coordinates(g) for _, g in clipped) <= VECTOR_LIMIT:
-        return clipped, False
+def pick_lines(geoms, extent, size, window):
+    tolerance = SIMPLIFY_PX * (extent[2] - extent[0]) / size[0]
+    lines = [(style, shapely.simplify(g.boundary if window is None else shapely.clip_by_rect(g.boundary, *extent),
+                                      tolerance, preserve_topology=False)) for style, g in geoms]
+    if sum(shapely.get_num_coordinates(g) for _, g in lines) <= VECTOR_LIMIT:
+        return lines, False
     return [], True
 
 
@@ -186,7 +186,7 @@ def render_side(data, step, side, raster, extent, size, window):
         if not closed.is_empty:
             img = draw_filled(img, closed, extent, MAGENTA, 130)
     geoms = line_layers(data, step, side)
-    lines, burn = pick_lines(geoms, extent, window)
+    lines, burn = pick_lines(geoms, extent, size, window)
     if burn:
         for style, geom in geoms:
             if style in BURN:
@@ -279,11 +279,19 @@ def cache_file(work, stem, step, px):
     return work / "preview" / f"{stem}_{step}_{px}.json"
 
 
+def stamp(work, stem, step):
+    return (read_metrics(work, FOLDER_STEM if step == "merge" else stem).get(step) or {}).get("written")
+
+
 def preview(work, stems, stem, step, px, source_path, window=None):
+    current = stamp(work, stem, step)
     cached = cache_file(work, stem, step, px)
     if window is None and cached.exists():
-        return json.loads(cached.read_text())
+        out = json.loads(cached.read_text())
+        if out.get("stamp") == current:
+            return out
     out = build(work, stems, stem, step, px, source_path, window)
+    out["stamp"] = current
     if window is None and all(out[side].get("png") for side in SIDES):
         cached.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(str(cached) + ".part")

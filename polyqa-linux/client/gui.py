@@ -8,7 +8,8 @@ from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, Qt, QThread, QTh
 from PySide6.QtGui import (QColor, QDesktopServices, QFontMetrics, QIcon, QPainterPath, QPen, QPixmap,
                            QPolygonF, QTransform)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-                               QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView,
+                               QGraphicsEllipseItem, QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem,
+                               QGraphicsScene, QGraphicsView,
                                QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QSizePolicy,
                                QSplitter, QVBoxLayout, QWidget)
 
@@ -61,12 +62,18 @@ QPushButton#markBad { background: #f6e4ec; border-color: #ab1f68; color: #ab1f68
 QLineEdit { border: 1px solid #c7d1cc; padding: 5px; background: #ffffff; }
 QGraphicsView { border: none; background: #eef1ed; }
 QFrame#sep { background: #dde4df; }
+QLabel#size { color: #7d939d; font-size: 12.5px; }
+QLabel#advice { color: #1f6273; font-size: 13px; }
+QLineEdit#small { padding: 3px 5px; }
 QSplitter::handle:horizontal { background: transparent; border-left: 1px solid #dde4df; }
 """
 
 LINE_STYLES = {"before": ("#10242e", 2, Qt.SolidLine, 3),
                "after": ("#1f6273", 2, Qt.SolidLine, 3),
-               "ghost": ("#10242e", 1, Qt.DashLine, 2)}
+               "ghost": ("#10242e", 1, Qt.DashLine, 2),
+               "trial": ("#d2691e", 2, Qt.DashLine, 4)}
+MARKER = "#ab1f68"
+SPOT_VIEW = 40
 SIDES = ("before", "after")
 DETAIL_MS = 400
 RAIL_MIN = 140
@@ -127,7 +134,15 @@ class Pane(QGraphicsView):
         self.detail.setZValue(1)
         self.scene().addItem(self.base)
         self.scene().addItem(self.detail)
-        self.lines = {"base": [], "detail": []}
+        self.lines = {"base": [], "detail": [], "trial": []}
+        self.marker = QGraphicsEllipseItem(-14, -14, 28, 28)
+        pen = QPen(QColor(MARKER), 2)
+        pen.setCosmetic(True)
+        self.marker.setPen(pen)
+        self.marker.setFlag(QGraphicsItem.ItemIgnoresTransformations)
+        self.marker.setZValue(5)
+        self.marker.hide()
+        self.scene().addItem(self.marker)
         self.setDragMode(QGraphicsView.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setMinimumHeight(300)
@@ -157,6 +172,22 @@ class Pane(QGraphicsView):
         self.lines[which] = items
         for item in items:
             self.scene().addItem(item)
+        if which != "trial":
+            self.use_detail(True)
+
+    def set_marker(self, pos):
+        if pos is None:
+            self.marker.hide()
+        else:
+            self.marker.setPos(pos)
+            self.marker.show()
+
+    def use_detail(self, on):
+        on = on and bool(self.lines["detail"])
+        for item in self.lines["base"]:
+            item.setVisible(not on)
+        for item in self.lines["detail"]:
+            item.setVisible(on)
 
     def fit(self):
         if self.has_image():
@@ -170,6 +201,14 @@ class Pane(QGraphicsView):
             return
         factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
         self.scale(factor, factor)
+        self.moved.emit()
+
+    def mouseDoubleClickEvent(self, event):
+        if not self.has_image():
+            return
+        target = self.mapToScene(event.position().toPoint())
+        self.scale(3, 3)
+        self.centerOn(target)
         self.moved.emit()
 
 
@@ -225,8 +264,9 @@ class Worker(QObject):
                 self.step_done.emit(folder, step, step == job["flag"])
             seen = len(job["done"])
             if job["running"] and job["step"] and job["total"]:
+                left = f" · noch etwa {duration(job['eta'])}" if job.get("eta") else ""
                 self.progress.emit(f"{prefix}{self.labels[job['step']]}: {job['stem']} "
-                                   f"({job['index']} von {job['total']})")
+                                   f"({job['index']} von {job['total']}){left}")
             if job["error"]:
                 text = "\n\n".join(t for t in (job["error"], job.get("trace")) if t)
                 settings.log(f"{folder} {job['step']}: {text}")
@@ -477,6 +517,9 @@ class Window(QWidget):
         self.save_timer.timeout.connect(self.save_rails)
         self.cache = Path(tempfile.gettempdir()) / "polyqa_cache"
         self.cache.mkdir(exist_ok=True)
+        self.rails = {}
+        self.spot_index = -1
+        self.trial_token = 0
         self.pool = QThreadPool.globalInstance()
         self.signals = CallSignals()
         self.signals.done.connect(self.call_done)
@@ -573,6 +616,31 @@ class Window(QWidget):
         pick_row.addWidget(self.next_btn)
         stage.addLayout(pick_row)
 
+        spots = QHBoxLayout()
+        spots.setContentsMargins(16, 0, 16, 10)
+        spots.setSpacing(8)
+        spot_prev = QPushButton("◀")
+        spot_next = QPushButton("▶")
+        for button, delta in ((spot_prev, -1), (spot_next, 1)):
+            button.setFixedWidth(34)
+            button.clicked.connect(lambda _=False, d=delta: self.step_spot(d))
+        self.spot_label = QLabel()
+        corner = QPushButton("eckigste Stelle")
+        corner.clicked.connect(self.corner_spot)
+        hint = QLabel("Doppelklick ins Bild zoomt dorthin")
+        hint.setObjectName("muted")
+        spots.addWidget(QLabel("Stellen:"))
+        spots.addWidget(spot_prev)
+        spots.addWidget(self.spot_label)
+        spots.addWidget(spot_next)
+        spots.addSpacing(10)
+        spots.addWidget(corner)
+        spots.addStretch(1)
+        spots.addWidget(hint)
+        self.spots_row = QWidget()
+        self.spots_row.setLayout(spots)
+        stage.addWidget(self.spots_row)
+
         twin = QHBoxLayout()
         twin.setContentsMargins(0, 0, 0, 0)
         twin.setSpacing(1)
@@ -609,6 +677,43 @@ class Window(QWidget):
         holder.setLayout(self.gauges)
         stage.addWidget(holder)
         stage.addWidget(self.line())
+
+        info = QHBoxLayout()
+        info.setContentsMargins(16, 8, 16, 0)
+        self.advice = QLabel()
+        self.advice.setObjectName("advice")
+        self.meta = QLabel()
+        self.meta.setObjectName("muted")
+        info.addWidget(self.advice)
+        info.addStretch(1)
+        info.addWidget(self.meta)
+        stage.addLayout(info)
+
+        trial = QHBoxLayout()
+        trial.setContentsMargins(16, 8, 16, 0)
+        trial.setSpacing(8)
+        self.try_dev = QLineEdit()
+        self.try_its = QLineEdit()
+        for edit in (self.try_dev, self.try_its):
+            edit.setObjectName("small")
+            edit.setFixedWidth(56)
+        try_btn = QPushButton("im Ausschnitt probieren")
+        try_btn.clicked.connect(self.request_trial)
+        self.trial_result = QLabel()
+        self.trial_result.setObjectName("muted")
+        self.adopt_btn = QPushButton("übernehmen")
+        self.adopt_btn.setToolTip("Werte in die Parameter schreiben, Glätten und Merge für den Ordner neu rechnen")
+        self.adopt_btn.clicked.connect(self.adopt_trial)
+        trial.addWidget(QLabel("Probe:  Abweichung"))
+        trial.addWidget(self.try_dev)
+        trial.addWidget(QLabel("m   Chaikin-Durchläufe"))
+        trial.addWidget(self.try_its)
+        trial.addWidget(try_btn)
+        trial.addWidget(self.trial_result, 1)
+        trial.addWidget(self.adopt_btn)
+        self.trial_row = QWidget()
+        self.trial_row.setLayout(trial)
+        stage.addWidget(self.trial_row)
 
         actions = QHBoxLayout()
         actions.setContentsMargins(16, 12, 16, 14)
@@ -770,6 +875,10 @@ class Window(QWidget):
             if token == self.detail_token and not error:
                 self.show_detail(payload)
             return
+        if kind == "trial":
+            if token == self.trial_token:
+                self.show_trial(payload, error)
+            return
         if token != self.token and kind != "mark":
             return
         if error:
@@ -831,12 +940,14 @@ class Window(QWidget):
 
     def pick_folder(self, index):
         self.folder_index = index
+        self.spot_index = -1
         self.raster_index = 0
         self.set_status("")
         self.ask_state()
 
     def pick_step(self, index):
         self.step_index = index
+        self.spot_index = -1
         self.refresh()
         self.load_previews()
 
@@ -845,6 +956,7 @@ class Window(QWidget):
 
     def pick_raster(self, index):
         self.raster_index = index
+        self.spot_index = -1
         self.refresh()
         self.load_previews()
 
@@ -854,6 +966,8 @@ class Window(QWidget):
         self.syncing = True
         self.copy_view(source)
         self.syncing = False
+        for pane in self.panes.values():
+            pane.use_detail(False)
         self.detail_timer.start()
 
     def copy_view(self, source):
@@ -920,6 +1034,10 @@ class Window(QWidget):
         key = self.view_key_now()
         had = any(pane.has_image() for pane in self.panes.values())
         fresh = key != self.view_key or not had
+        if fresh:
+            self.clear_trial()
+            self.spot_index = -1
+            self.update_extras()
         self.view, self.view_key = view, key
         self.detail_token += 1
         self.detail_window = None
@@ -956,6 +1074,8 @@ class Window(QWidget):
             return
         window = [round(v, 3) for v in self.to_geo(rect)]
         if window == self.detail_window:
+            for p in self.panes.values():
+                p.use_detail(True)
             return
         self.detail_window = window
         self.detail_token += 1
@@ -990,24 +1110,35 @@ class Window(QWidget):
                 item.widget().hide()
                 item.widget().deleteLater()
 
-    def add_row(self, layout, row, active, on_click):
-        if active:
-            row.setObjectName("rowActive")
-        row.clicked.connect(on_click)
-        layout.insertWidget(layout.count() - 1, row)
+    def fill_rail(self, layout, specs, active, on_pick):
+        built = self.rails.get(id(layout))
+        if built is None or built[0] != specs:
+            self.clear(layout, 2)
+            rows = []
+            for index, (left, style, rights) in enumerate(specs):
+                row = Row(left, style, rights)
+                row.clicked.connect(lambda i=index: on_pick(i))
+                layout.insertWidget(layout.count() - 1, row)
+                rows.append(row)
+            built = self.rails[id(layout)] = (specs, rows)
+        for index, row in enumerate(built[1]):
+            name = "rowActive" if index == active else "row"
+            if row.objectName() != name:
+                row.setObjectName(name)
+                row.style().unpolish(row)
+                row.style().polish(row)
 
     def build_folders(self):
-        self.clear(self.folder_layout, 2)
-        for index, folder in enumerate(self.folders):
+        specs = []
+        for folder in self.folders:
             s = folder["summary"]
             rights = [(f"{s['done']}/{s['total']}", "ok" if s["done"] == s["total"] else "folderDim")]
             if s["issues"]:
                 rights.append((f"{s['issues']} !", "flag"))
             if s["bad"]:
                 rights.append((f"{s['bad']} ✗", "flag"))
-            row = Row(folder["name"], "folderName", rights)
-            self.add_row(self.folder_layout, row, index == self.folder_index,
-                         lambda i=index: self.pick_folder(i))
+            specs.append((folder["name"], "folderName", rights))
+        self.fill_rail(self.folder_layout, specs, self.folder_index, self.pick_folder)
 
     def file_status(self, stem):
         found = self.state["metrics"].get(stem, {})
@@ -1022,17 +1153,21 @@ class Window(QWidget):
         return ("offen", "folderDim") if done == 0 else (f"{done}/{len(keys)}", "folderDim")
 
     def build_files(self):
-        self.clear(self.file_layout, 2)
-        if not self.folder or not self.state:
-            return
-        for index, stem in enumerate(self.folder["stems"]):
-            mark = self.state["review"].get(stem)
-            rights = [self.file_status(stem)]
-            if mark:
-                rights.append(("✓", "ok") if mark == "ok" else ("✗", "flag"))
-            row = Row(self.raster_name(index), "fileName", rights)
-            self.add_row(self.file_layout, row, index == self.raster_index,
-                         lambda i=index: self.pick_raster(i))
+        specs = []
+        sizes = self.folder.get("sizes") if self.folder else None
+        head = "Dateien"
+        if sizes:
+            head += f"  ·  {len(sizes)}  ·  {human_size(sum(sizes))}"
+        self.file_layout.itemAt(0).widget().setText(head)
+        if self.folder and self.state:
+            for index, stem in enumerate(self.folder["stems"]):
+                mark = self.state["review"].get(stem)
+                rights = [(human_size(sizes[index]), "size")] if sizes else []
+                rights.append(self.file_status(stem))
+                if mark:
+                    rights.append(("✓", "ok") if mark == "ok" else ("✗", "flag"))
+                specs.append((self.raster_name(index), "fileName", rights))
+        self.fill_rail(self.file_layout, specs, self.raster_index, self.pick_raster)
 
     def build_tabs(self):
         self.clear(self.tabs, 0)
@@ -1094,6 +1229,7 @@ class Window(QWidget):
         running = self.thread is not None
         self.all_btn.setEnabled(not running and bool(self.folders) and bool(self.steps))
         self.all_fresh.setEnabled(not running)
+        self.update_extras()
         if not self.folders or not self.steps:
             self.title.setText("Keine Verbindung" if not settings.configured(self.cfg) else "Keine Ordner")
             self.how.setText("Über „Verbindung“ Serverskript und Datenordner eintragen.")
@@ -1123,12 +1259,128 @@ class Window(QWidget):
         self.single.setEnabled(not running and self.state is not None)
         self.update_copy()
 
+    def update_extras(self):
+        payload = self.payload() if self.folders and self.steps else None
+        smooth = self.step == "smooth" and payload is not None and not payload.get("trace")
+        spots = (payload or {}).get("spots") or []
+        self.spots_row.setVisible(smooth and bool(spots or payload.get("corner")))
+        if self.spot_index >= len(spots):
+            self.spot_index = -1
+        if self.spot_index < 0:
+            self.spot_label.setText(f"größte Abweichungen ({len(spots)})")
+        else:
+            spot = spots[self.spot_index]
+            self.spot_label.setText(f"größte Abweichung {self.spot_index + 1} von {len(spots)}: "
+                                    f"{decimal(spot['dev'])} m")
+        self.trial_row.setVisible(smooth)
+        self.adopt_btn.setEnabled(self.thread is None)
+        self.advice.setText((payload or {}).get("hint", ""))
+        self.meta.setText(self.run_time(payload))
+
+    def run_time(self, payload):
+        if not payload or payload.get("seconds") is None:
+            return ""
+        if self.step == "merge":
+            return f"Rechenzeit {duration(payload['seconds'])}"
+        total = sum(m[self.step].get("seconds") or 0 for m in self.state["metrics"].values() if self.step in m)
+        return (f"Rechenzeit: dieser Raster {duration(payload['seconds'])}  ·  "
+                f"{self.labels[self.step]} im Ordner {duration(total)}")
+
+    def step_spot(self, delta):
+        spots = (self.payload() or {}).get("spots") or []
+        if not spots:
+            return
+        self.spot_index = (self.spot_index + delta) % len(spots) if self.spot_index >= 0 else \
+            (0 if delta > 0 else len(spots) - 1)
+        self.update_extras()
+        self.zoom_to(spots[self.spot_index])
+
+    def corner_spot(self):
+        corner = (self.payload() or {}).get("corner")
+        if corner:
+            self.zoom_to(corner)
+
+    def zoom_to(self, spot):
+        if not self.view or not self.view.get("extent"):
+            return
+        self.drop_trial_lines()
+        sx, sy = self.to_scene(spot["x"], spot["y"])
+        left, _, right, _ = self.view["extent"]
+        meters_per_px = (right - left) / self.view["size"][0]
+        pane = self.panes["after"]
+        span = SPOT_VIEW * float(self.cfg["max_deviation"]) / meters_per_px
+        scale = max(1.0, min(pane.viewport().width(), pane.viewport().height()) / span)
+        self.syncing = True
+        pane.setTransform(QTransform.fromScale(scale, scale))
+        pane.centerOn(sx, sy)
+        self.syncing = False
+        for p in self.panes.values():
+            p.set_marker(QPointF(sx, sy))
+        self.view_moved(pane)
+
+    def request_trial(self):
+        pane = self.panes["after"]
+        if not self.view or not self.view.get("extent") or pane.transform().m11() <= 1.0:
+            self.trial_result.setText("erst hineinzoomen oder eine Stelle wählen")
+            return
+        try:
+            dev, its = number(self.try_dev.text()), int(number(self.try_its.text()))
+        except ValueError:
+            self.trial_result.setText("Zahlen prüfen")
+            return
+        if dev <= 0 or its < 1:
+            self.trial_result.setText("Abweichung über 0, mindestens 1 Durchlauf")
+            return
+        window = ",".join(f"{v:.3f}" for v in self.to_geo(pane.visible()))
+        self.trial_token += 1
+        self.trial_result.setText("rechnet …")
+        self.pool.start(CallJob(self.trial_token, "trial", dict(self.cfg, max_deviation=dev, chaikin_iterations=its),
+                                "trial", self.signals, folder=self.folder["name"], stem=self.stem, window=window))
+
+    def show_trial(self, payload, error):
+        if error:
+            self.trial_result.setText("Probe fehlgeschlagen, Details im Log")
+            settings.log(f"Probe: {error}")
+            return
+        self.panes["after"].set_lines("trial", self.line_items(payload["lines"]))
+        if payload["quantile"] is None:
+            self.trial_result.setText("Probe: im Ausschnitt nichts geglättet")
+        else:
+            self.trial_result.setText(f"Probe (orange): 99 % {decimal(payload['quantile'], 2)} m  ·  "
+                                      f"Spitze {decimal(payload['peak'], 2)} m")
+
+    def adopt_trial(self):
+        try:
+            dev, its = number(self.try_dev.text()), int(number(self.try_its.text()))
+        except ValueError:
+            self.trial_result.setText("Zahlen prüfen")
+            return
+        self.cfg["max_deviation"], self.cfg["chaikin_iterations"] = dev, its
+        settings.save(self.cfg)
+        self.clear_trial()
+        self.start(["smooth", "merge"], fresh=True)
+
+    def clear_trial(self):
+        self.drop_trial_lines()
+        self.try_dev.setText(decimal(float(self.cfg["max_deviation"])))
+        self.try_its.setText(str(self.cfg["chaikin_iterations"]))
+        for pane in self.panes.values():
+            pane.set_marker(None)
+
+    def drop_trial_lines(self):
+        self.trial_token += 1
+        self.trial_result.setText("")
+        for pane in self.panes.values():
+            pane.set_lines("trial", [])
+
     def load_previews(self):
         cached = self.preview_cache()
         if cached.exists():
-            self.token += 1
-            self.show_view(json.loads(cached.read_text()))
-            return
+            view = json.loads(cached.read_text())
+            if view.get("stamp") == (self.payload() or {}).get("written"):
+                self.token += 1
+                self.show_view(view)
+                return
         if self.view_key != self.view_key_now():
             self.view, self.side_notes = None, {}
             self.detail_token += 1
@@ -1238,6 +1490,32 @@ class Window(QWidget):
 
 def first_line(text):
     return next((line for line in text.splitlines() if line.strip()), text)
+
+
+def decimal(value, digits=1):
+    return f"{value:.{digits}f}".replace(".", ",")
+
+
+def human_size(size):
+    if size >= 1e9:
+        return f"{decimal(size / 1e9)} GB"
+    if size >= 1e6:
+        return f"{size / 1e6:.0f} MB"
+    return f"{size / 1e3:.0f} kB"
+
+
+def duration(seconds):
+    if seconds < 10:
+        return f"{decimal(seconds)} s"
+    if seconds < 90:
+        return f"{seconds:.0f} s"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds // 3600:.0f} h {seconds % 3600 / 60:.0f} min"
+
+
+def number(text):
+    return float(text.strip().replace(",", "."))
 
 
 def launch():

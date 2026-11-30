@@ -91,25 +91,27 @@ Dann von Windows: `ssh -X benutzer@server /opt/polyqa/polyqa`.
 ### Aktualisieren ohne git
 
 Holt nur den Ordner `polyqa-linux` aus dem share-Repo und legt ihn über den
-bestehenden (Symlinks und Ausführrechte bleiben, `~/.polyqa.json` bleibt):
+bestehenden polyqa-Ordner (Symlinks und Ausführrechte bleiben, `~/.polyqa.json`
+und Ergebnisse bleiben). Im polyqa-Ordner, also dort, wo `client/` und `server/` liegen:
 
     curl -L https://codeload.github.com/kay-ki/share/tar.gz/main \
-      | sudo tar -xz -C /opt/polyqa --strip-components=2 share-main/polyqa-linux
+      | tar -xz --strip-components=2 share-main/polyqa-linux
 
 Ohne Internet auf dem Server: dieselbe Adresse im Browser laden, die Datei
-`share-main.tar.gz` hinüberkopieren und `sudo tar -xzf share-main.tar.gz -C /opt/polyqa
---strip-components=2 share-main/polyqa-linux`.
+`share-main.tar.gz` hinüberkopieren und im polyqa-Ordner `tar -xzf share-main.tar.gz
+--strip-components=2 share-main/polyqa-linux`. Danach polyqa neu starten. Was sich
+geändert hat, steht in `AENDERUNGEN.md`.
 
 ### Starten mit Doppelklick (Desktop auf dem Server, z. B. XFCE)
 
-`polyqa` und `starter-einrichten` neben `client/` und `server/` legen, also nach
-`/opt/polyqa/`, dann einmal im Terminal:
+`polyqa` und `starter-einrichten` liegen neben `client/` und `server/` im
+polyqa-Ordner. Dort einmal im Terminal:
 
-    /opt/polyqa/starter-einrichten
+    ./starter-einrichten
 
 Danach steht polyqa im Startmenü und auf dem Schreibtisch. Der Starter nimmt das
 erste Python, das PySide6 hat: `$POLYQA_PYTHON`, `~/polyqa-venv`,
-`/opt/polyqa/venv`, `python3`. Kein venv aktivieren, nichts kompilieren: Änderungen
+`venv/` im polyqa-Ordner, `python3`. Kein venv aktivieren, nichts kompilieren: Änderungen
 an `client/*.py` und `server/*.py` gelten beim nächsten Start. Findet er kein
 passendes Python, sagt er das in einem Fenster und in `~/polyqa.log`.
 
@@ -158,8 +160,13 @@ als das Übersichtsbild Pixel hat, bekommt nach einer knappen halben Sekunde den
 sichtbaren Ausschnitt in voller Schärfe nachgeladen, für beide Seiten gleich.
 Umrisse sind Linien, keine Pixel, und bleiben bei jedem Zoom gleich dünn; bei
 „Löcher schließen“ und „Glätten“ steht im Nachher-Bild der vorherige Umriss
-gestrichelt darunter. Über 200 000 Eckpunkten kommen die Linien nur für den
-sichtbaren Ausschnitt.
+gestrichelt darunter. In der Übersicht sind die Linien auf Bildschirmauflösung
+ausgedünnt; beim Hineinzoomen kommen sie für den Ausschnitt in voller Genauigkeit.
+Doppelklick ins Bild zoomt an diese Stelle.
+
+Neben jeder Datei steht ihre Größe, über der Liste Anzahl und Summe. Unter den
+Prüfzahlen steht die Rechenzeit des Schritts für diesen Raster und für den ganzen
+Ordner, während eines Laufs in der Statuszeile die geschätzte Restzeit des Schritts.
 
 Mit „✓ passt“ und „✗ passt nicht“ über den Bildern lässt sich jede Datei von Hand
 abhaken; noch einmal klicken nimmt die Markierung zurück. Die Markierungen liegen
@@ -169,8 +176,8 @@ Rasterschritt für den Ordner neu gerechnet wird.
 „Ordner rechnen" läuft alle offenen Schritte nacheinander durch und bleibt stehen, sobald
 eine Prüfung anschlägt; die Ansicht springt dabei auf den jeweils fertigen
 Schritt. Danach heißt der Knopf „trotzdem weiterrechnen". „nur diesen Schritt"
-rechnet einen Schritt für alle Raster neu, dann werden auch alle Bilder ab diesem
-Schritt neu gezeichnet.
+rechnet einen Schritt für alle Raster neu; alle Schritte danach gelten ab dem Start
+als offen, weil sie auf dem alten Stand beruhen. „Ordner rechnen“ holt sie nach.
 
 „alle Ordner rechnen“ oben rechnet die Ordner nacheinander durch und bleibt bei
 Prüfungen nicht stehen; Fehler in einem Ordner werden am Ende genannt, der Rest
@@ -182,7 +189,8 @@ Oberfläche startet ihn und fragt alle drei Sekunden den Stand ab. Bricht die
 Verbindung ab oder wird die Oberfläche geschlossen, rechnet der Server weiter;
 beim nächsten Öffnen des Ordners hängt sich die Oberfläche wieder an. Während
 des Laufs heißt der Knopf „anhalten“. Nach Anhalten oder Absturz macht „Ordner
-rechnen“ beim ersten Raster weiter, das im laufenden Schritt noch fehlt. Je
+rechnen“ beim ersten Raster weiter, das im laufenden Schritt noch fehlt. Raster,
+die mit Fehler endeten, werden dabei neu versucht, etwa nach einem Update. Je
 Ordner läuft höchstens eine Rechnung.
 
 Gefunden werden `.tif`, `.tiff` und `.png` in allen Unterordnern einer Gruppe.
@@ -230,7 +238,18 @@ versucht, erst danach bleibt er ungeglättet und zählt unter „Geometrie gült
 vereinfacht werden konnten; in der Zeile über dem Nachher-Bild steht der Ring mit
 den meisten 90-Grad-Ecken. Der Schritt schlägt an, wenn das Budget gerissen ist,
 die Geometrie ungültig ist oder nach dem Glätten noch über 20 % der Ecken bei
-90 Grad liegen. Dann Parameter ändern und „nur diesen Schritt“.
+90 Grad liegen. Dann steht darunter ein kurzer Hinweis, in welche Richtung der
+Parameter muss.
+
+Zum Prüfen springt „Stellen ◀ ▶“ im Reiter „Glätten“ zu den zehn Stellen mit der
+größten Abweichung, „eckigste Stelle“ in den Ring mit den meisten 90-Grad-Ecken;
+beide Bilder zoomen hin, ein Kreis markiert den Punkt. Mit „Probe“ lassen sich an
+der sichtbaren Stelle andere Werte für Abweichung und Chaikin-Durchläufe ausprobieren:
+Der Server glättet nur den Ausschnitt (unter einer Sekunde) und zeichnet das
+Ergebnis orange gestrichelt dazu, mit 99-%-Wert und Spitze für den Ausschnitt.
+Nichts wird gespeichert. „übernehmen“ schreibt die Werte in die Parameter und rechnet
+Glätten und Merge für den Ordner neu. Stellen gibt es für Raster, die mit dieser
+Version geglättet wurden.
 
 Die wichtigste Zahl ist **Fläche ÷ Pixelfläche**: Sie muss bei 1,00 liegen. Ein
 Wert wie 0,38 heißt, dass die Maske invertiert ist oder das falsche Band
