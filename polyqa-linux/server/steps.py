@@ -182,20 +182,42 @@ def down(src_path, work, stem, target_res, crs_fallback):
             "after": f"{de(new_res, 2)} m, {size_after[0]} × {size_after[1]} px"}
 
 
-def grey(work, stem, nodata_fallback):
+def color_count(ds):
+    return 3 if ds.RasterCount >= 3 else 1
+
+
+def pixel_values(path, x, y):
+    ds = gdal.Open(path)
+    col, row = (int(np.floor(v)) for v in gdal.ApplyGeoTransform(gdal.InvGeoTransform(ds.GetGeoTransform()), x, y))
+    if not (0 <= col < ds.RasterXSize and 0 <= row < ds.RasterYSize):
+        return None
+    return [float(ds.GetRasterBand(i).ReadAsArray(col, row, 1, 1)[0, 0]) for i in range(1, color_count(ds) + 1)]
+
+
+def value_label(values):
+    return de(values[0], 0) if len(set(values)) == 1 else " · ".join(de(v, 0) for v in values)
+
+
+def grey(work, stem, nodata_fallback, picked):
     ds = gdal.Open(result_path(work, stem, "down"))
     bands, alpha = ds.RasterCount, alpha_band(ds)
     first = ds.GetRasterBand(1)
     lut = color_lut(first) if bands <= 2 else None
     file_nodata = first.GetNoDataValue()
     nodata = file_nodata if file_nodata is not None else nodata_fallback
-    colors = 3 if bands >= 3 else 1
+    colors = color_count(ds)
+    if picked is not None:
+        if len(picked) not in (1, colors):
+            raise RuntimeError(f"NoData per Klick hat {len(picked)} Werte, dieser Raster {colors} Farbbänder")
+        nodata = picked if len(picked) == colors else picked * colors
+    else:
+        nodata = None if nodata is None else [nodata] * colors
     if nodata is None and not alpha:
         out_nodata = None
-    elif lut is not None or nodata is None:
+    elif lut is not None or nodata is None or len(set(nodata)) > 1 or not 0 <= nodata[0] <= 255:
         out_nodata = 0
     else:
-        out_nodata = int(nodata)
+        out_nodata = int(nodata[0])
     out_path = str(step_output(work, "grey", stem))
     out = create_byte(out_path, ds, out_nodata)
     band = out.GetRasterBand(1)
@@ -204,7 +226,7 @@ def grey(work, stem, nodata_fallback):
         raw = [ds.GetRasterBand(i).ReadAsArray(x, y, w, h) for i in range(1, colors + 1)]
         invalid = np.zeros((h, w), dtype=bool)
         if nodata is not None:
-            invalid = np.all([r == nodata for r in raw], axis=0)
+            invalid = np.all([r == v for r, v in zip(raw, nodata)], axis=0)
         if alpha:
             invalid |= ds.GetRasterBand(alpha).ReadAsArray(x, y, w, h) == 0
         if lut is not None:
@@ -227,12 +249,14 @@ def grey(work, stem, nodata_fallback):
     band.FlushCache()
     res = pixel_size(ds)[0]
     out, ds = None, None
-    if alpha:
-        source = "Alphakanal" + (f" und {de(nodata, 0)}" if nodata is not None else "")
+    if picked is not None:
+        source = value_label(nodata) + ", per Klick" + (" und Alphakanal" if alpha else "")
+    elif alpha:
+        source = "Alphakanal" + (f" und {value_label(nodata)}" if nodata is not None else "")
     elif nodata is None:
         source = "nicht gesetzt"
     else:
-        source = de(nodata, 0) + (", Ersatz" if file_nodata is None else "")
+        source = value_label(nodata) + (", Ersatz" if file_nodata is None else "")
     gauges = [["Bänder", f"{bands} → 1" + (", Palette" if lut is not None else ""), "ok"],
               ["NoData aus", source, "flag" if out_nodata is None else "ok"],
               ["Grau = NoData, verschoben", count_label(nudged), "ok"]]
@@ -241,7 +265,7 @@ def grey(work, stem, nodata_fallback):
             "after": f"1 Band, NoData {out_nodata if out_nodata is not None else 'keiner'}"}
 
 
-def mask(work, stem):
+def mask(work, stem, picked):
     ds = gdal.Open(result_path(work, stem, "grey"))
     out_path = str(step_output(work, "mask", stem))
     nodata = ds.GetRasterBand(1).GetNoDataValue()
@@ -265,7 +289,7 @@ def mask(work, stem):
     plateaus = int(((hist / max(hist.sum(), 1)) > 0.05).sum()) if hist.sum() else 0
     bad_share = share <= 0.001 or share >= 0.999
     gauges = [["Gültige Pixel", f"{de(share * 100, 1)} %", "flag" if bad_share else "ok"],
-              ["NoData-Wert", "nicht gesetzt" if nodata is None else de(nodata, 0),
+              ["NoData-Wert", "nicht gesetzt" if nodata is None else de(nodata, 0) + (", per Klick" if picked else ""),
                "flag" if nodata is None else "ok"],
               ["Werte über 5 % Anteil", str(plateaus), "flag" if plateaus > 2 else "ok"]]
     return {"path": out_path, "flag": bad_share or nodata is None or plateaus > 2,

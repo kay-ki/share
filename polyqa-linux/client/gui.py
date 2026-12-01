@@ -74,6 +74,7 @@ LINE_STYLES = {"before": ("#10242e", 2, Qt.SolidLine, 3),
                "trial": ("#d2691e", 2, Qt.DashLine, 4)}
 MARKER = "#ab1f68"
 SPOT_VIEW = 40
+PICK_STEPS = ("grey", "mask")
 SIDES = ("before", "after")
 DETAIL_MS = 400
 RAIL_MIN = 140
@@ -125,6 +126,7 @@ class Row(QWidget):
 
 class Pane(QGraphicsView):
     moved = Signal()
+    picked = Signal(QPointF)
 
     def __init__(self):
         super().__init__()
@@ -143,6 +145,7 @@ class Pane(QGraphicsView):
         self.marker.setZValue(5)
         self.marker.hide()
         self.scene().addItem(self.marker)
+        self.picking = False
         self.setDragMode(QGraphicsView.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setMinimumHeight(300)
@@ -195,6 +198,21 @@ class Pane(QGraphicsView):
 
     def visible(self):
         return self.mapToScene(self.viewport().rect()).boundingRect().intersected(self.sceneRect())
+
+    def set_picking(self, on):
+        self.picking = on
+        if on:
+            self.setDragMode(QGraphicsView.NoDrag)
+            self.viewport().setCursor(Qt.CrossCursor)
+        else:
+            self.viewport().unsetCursor()
+            self.setDragMode(QGraphicsView.ScrollHandDrag)
+
+    def mousePressEvent(self, event):
+        if self.picking and self.has_image() and event.button() == Qt.LeftButton:
+            self.picked.emit(self.mapToScene(event.position().toPoint()))
+            return
+        super().mousePressEvent(event)
 
     def wheelEvent(self, event):
         if not self.has_image():
@@ -520,6 +538,8 @@ class Window(QWidget):
         self.rails = {}
         self.spot_index = -1
         self.trial_token = 0
+        self.pick_token = 0
+        self.pick_values = None
         self.pool = QThreadPool.globalInstance()
         self.signals = CallSignals()
         self.signals.done.connect(self.call_done)
@@ -661,6 +681,7 @@ class Window(QWidget):
             header.addWidget(note, 1)
             pane = Pane()
             pane.moved.connect(lambda p=pane: self.view_moved(p))
+            pane.picked.connect(self.pick_pixel)
             column.addLayout(header)
             column.addWidget(pane, 1)
             holder = QWidget()
@@ -714,6 +735,30 @@ class Window(QWidget):
         self.trial_row = QWidget()
         self.trial_row.setLayout(trial)
         stage.addWidget(self.trial_row)
+
+        pick = QHBoxLayout()
+        pick.setContentsMargins(16, 8, 16, 0)
+        pick.setSpacing(8)
+        self.pick_btn = QPushButton("NoData per Klick")
+        self.pick_btn.setToolTip("Auf eine leere Stelle im Bild klicken; der Wert kommt aus der Originaldatei")
+        self.pick_btn.clicked.connect(self.start_pick)
+        self.pick_label = QLabel()
+        self.pick_label.setObjectName("muted")
+        self.pick_raster = QPushButton("diesen Raster")
+        self.pick_raster.clicked.connect(lambda: self.set_nodata(False))
+        self.pick_folder = QPushButton("ganzen Ordner")
+        self.pick_folder.clicked.connect(lambda: self.set_nodata(True))
+        self.pick_cancel = QPushButton("abbrechen")
+        self.pick_cancel.clicked.connect(self.end_pick)
+        self.pick_unset = QPushButton("Klick-Wert löschen")
+        self.pick_unset.clicked.connect(self.unset_nodata)
+        for widget in (self.pick_btn, self.pick_label, self.pick_raster, self.pick_folder, self.pick_cancel):
+            pick.addWidget(widget)
+        pick.addStretch(1)
+        pick.addWidget(self.pick_unset)
+        self.pick_row = QWidget()
+        self.pick_row.setLayout(pick)
+        stage.addWidget(self.pick_row)
 
         actions = QHBoxLayout()
         actions.setContentsMargins(16, 12, 16, 14)
@@ -879,6 +924,10 @@ class Window(QWidget):
             if token == self.trial_token:
                 self.show_trial(payload, error)
             return
+        if kind in ("pixel", "nodata"):
+            if token == self.pick_token:
+                self.show_pixel(payload, error) if kind == "pixel" else self.nodata_done(payload, error)
+            return
         if token != self.token and kind != "mark":
             return
         if error:
@@ -1036,6 +1085,7 @@ class Window(QWidget):
         fresh = key != self.view_key or not had
         if fresh:
             self.clear_trial()
+            self.end_pick()
             self.spot_index = -1
             self.update_extras()
         self.view, self.view_key = view, key
@@ -1274,8 +1324,105 @@ class Window(QWidget):
                                     f"{decimal(spot['dev'])} m")
         self.trial_row.setVisible(smooth)
         self.adopt_btn.setEnabled(self.thread is None)
+        self.update_pick()
         self.advice.setText((payload or {}).get("hint", ""))
         self.meta.setText(self.run_time(payload))
+
+    def picking(self):
+        return self.panes["before"].picking
+
+    def own_nodata(self):
+        found = (self.state or {}).get("nodata") or {}
+        if self.stem in found:
+            return self.stem, found[self.stem], "diesen Raster"
+        if self.folder_stem in found:
+            return self.folder_stem, found[self.folder_stem], "den Ordner"
+        return None
+
+    def update_pick(self):
+        self.pick_row.setVisible(self.step in PICK_STEPS and self.state is not None)
+        idle = self.thread is None
+        chosen = self.picking() and self.pick_values is not None
+        own = self.own_nodata() if self.state else None
+        self.pick_btn.setEnabled(idle and not self.picking())
+        self.pick_raster.setVisible(chosen)
+        self.pick_folder.setVisible(chosen)
+        self.pick_raster.setEnabled(idle)
+        self.pick_folder.setEnabled(idle)
+        self.pick_cancel.setVisible(self.picking())
+        self.pick_unset.setVisible(own is not None and not self.picking())
+        self.pick_unset.setEnabled(idle)
+        if not self.picking():
+            self.pick_label.setText(f"NoData per Klick für {own[2]}: {pixel_text(own[1])}" if own else "")
+
+    def start_pick(self):
+        self.pick_values = None
+        self.pick_token += 1
+        for pane in self.panes.values():
+            pane.set_picking(True)
+        self.pick_label.setText("In eine leere Stelle klicken")
+        self.update_pick()
+
+    def end_pick(self):
+        self.pick_token += 1
+        self.pick_values = None
+        for pane in self.panes.values():
+            pane.set_picking(False)
+            pane.set_marker(None)
+        self.update_pick()
+
+    def pick_pixel(self, pos):
+        if not self.view or not self.view.get("extent"):
+            return
+        left, bottom, right, top = self.view["extent"]
+        w, h = self.view["size"]
+        x, y = left + pos.x() * (right - left) / w, top - pos.y() * (top - bottom) / h
+        for pane in self.panes.values():
+            pane.set_marker(pos)
+        self.pick_values = None
+        self.pick_token += 1
+        self.pick_label.setText("liest …")
+        self.update_pick()
+        self.pool.start(CallJob(self.pick_token, "pixel", self.cfg, "pixel", self.signals,
+                                folder=self.folder["name"], stem=self.stem, at=f"{x:.6f},{y:.6f}"))
+
+    def show_pixel(self, payload, error):
+        if error:
+            self.pick_label.setText("Lesen fehlgeschlagen, Details im Log")
+            settings.log(f"Pixel lesen: {error}")
+            return
+        if payload["values"] is None:
+            self.pick_label.setText("außerhalb des Rasters, nochmal klicken")
+            return
+        self.pick_values = payload["values"]
+        self.pick_label.setText(f"Pixel {pixel_text(self.pick_values)}   als NoData für")
+        self.update_pick()
+
+    def set_nodata(self, whole_folder):
+        value = ",".join(f"{v:g}" for v in self.pick_values)
+        self.send_nodata(self.folder_stem if whole_folder else self.stem, value)
+
+    def unset_nodata(self):
+        own = self.own_nodata()
+        if own:
+            self.send_nodata(own[0], "")
+
+    def send_nodata(self, key, value):
+        self.pick_token += 1
+        self.pick_label.setText("speichert …")
+        self.pool.start(CallJob(self.pick_token, "nodata", self.cfg, "nodata", self.signals,
+                                folder=self.folder["name"], stem=key, value=value))
+
+    def nodata_done(self, payload, error):
+        if error:
+            self.pick_label.setText("Speichern fehlgeschlagen, Details im Log")
+            settings.log(f"NoData per Klick: {error}")
+            return
+        self.state["nodata"] = payload["nodata"]
+        self.end_pick()
+        order = [k for k, _, _ in self.steps]
+        self.drop_cache(self.folder["name"], order.index("grey"))
+        self.start(order[order.index("grey"):], fresh=False)
 
     def run_time(self, payload):
         if not payload or payload.get("seconds") is None:
@@ -1490,6 +1637,10 @@ class Window(QWidget):
 
 def first_line(text):
     return next((line for line in text.splitlines() if line.strip()), text)
+
+
+def pixel_text(values):
+    return f"{values[0]:g}" if len(set(values)) == 1 else " · ".join(f"{v:g}" for v in values)
 
 
 def decimal(value, digits=1):

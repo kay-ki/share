@@ -226,6 +226,14 @@ werden; wie viele das waren, zeigt „Grau = NoData, verschoben“. Echte
 NoData-Flecken mitten im Bild werden zu Löchern, die kleinen schließt der
 nächste Schritt.
 
+Ist die Maske ein volles Rechteck oder leer, stimmt der NoData-Wert nicht. Dann im
+Reiter „Graustufen“ oder „Maske“ auf „NoData per Klick“ und ins Bild auf eine leere
+Stelle klicken. Der Wert kommt aus der Originaldatei, nicht aus dem Vorschaubild.
+Danach „diesen Raster“ oder „ganzen Ordner“ wählen; polyqa rechnet ab Graustufen neu,
+nur die betroffenen Raster. Der Klick-Wert gewinnt vor dem Wert in der Datei und vor
+„NoData-Ersatz“, die Datei selbst bleibt unverändert. „Klick-Wert löschen“ nimmt ihn
+wieder weg. Gilt der Wert für den ganzen Ordner, löscht das alle Klick-Werte des Ordners.
+
 Glätten sucht je Ring den größten Douglas-Wert zwischen Pixelgröße und
 „Größte Abweichung“, bei dem das Ergebnis nach Chaikin noch im Budget liegt:
 99 % der Linie höchstens „Größte Abweichung“ vom Pixelumriss entfernt, keine Stelle
@@ -263,6 +271,7 @@ Anteil nahe 100 %, nach dem Glätten muss er gegen null gehen.
     <datenordner>/polyqa_work/<gruppe>/preview/               die Bilder
     <datenordner>/polyqa_work/<gruppe>/job.json, job.log      laufende Rechnung
     <datenordner>/polyqa_work/<gruppe>/review.json            Markierungen passt / passt nicht
+    <datenordner>/polyqa_work/<gruppe>/nodata.json            NoData per Klick
     <ausgabeordner>/<gruppe>.gpkg                             Ergebnis
 
 Gerendert wird dort, wo die Daten liegen: Über die Leitung gehen ein PNG von rund

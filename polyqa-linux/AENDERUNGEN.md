@@ -1,5 +1,17 @@
 # Änderungen
 
+## 2026-12-01: NoData per Klick
+
+| Datei | was |
+|---|---|
+| `client/gui.py` | Leiste „NoData per Klick“ in den Reitern Graustufen und Maske: Klick ins Bild, Wert für diesen Raster oder den ganzen Ordner übernehmen, „Klick-Wert löschen“ |
+| `server/polyqa_server.py` | Befehle `pixel` (liest den Wert an einer Stelle aus der Originaldatei) und `nodata` (speichert ihn in `nodata.json`, macht die betroffenen Raster ab Graustufen offen) |
+| `server/steps.py` | Graustufen nimmt den Klick-Wert vor dem Datei-Wert und dem NoData-Ersatz; die Prüfzahlen zeigen „per Klick“ |
+| `README.md` | Absatz zu NoData per Klick, `nodata.json` unter „Wo was liegt“ |
+| `AENDERUNGEN.md` | dieser Abschnitt |
+
+Nach dem Aktualisieren: Bisherige Ergebnisse bleiben. Neu gerechnet wird erst, wenn du einen Wert per Klick setzt.
+
 ## 2026-11-30: schneller, Glättung prüfen, Dateigröße
 
 Geänderte Dateien (alles andere ist gleich geblieben, auch `pakete/`, `polyqa`,

@@ -141,6 +141,20 @@ def write_review(work, review):
     os.replace(tmp, review_file(work))
 
 
+def nodata_file(work):
+    return work / "nodata.json"
+
+
+def read_nodata(work):
+    p = nodata_file(work)
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def picked_nodata(work, stem):
+    found = read_nodata(work)
+    return found.get(stem, found.get(steps.FOLDER_STEM))
+
+
 def summary(work, stems, metrics=None):
     review = read_review(work)
     done = issues = 0
@@ -173,7 +187,7 @@ def cmd_state(args):
                for stem, payload in found.items()}
     return {"steps": {k: step_state(found, k, stems) for k in steps.STEP_KEYS},
             "metrics": metrics, "job": job_status(work),
-            "review": read_review(work), "summary": summary(work, stems, found)}
+            "review": read_review(work), "summary": summary(work, stems, found), "nodata": read_nodata(work)}
 
 
 def cmd_mark(args):
@@ -188,6 +202,37 @@ def cmd_mark(args):
         review.pop(args.stem, None)
     write_review(work, review)
     return {"review": review, "summary": summary(work, stems)}
+
+
+def cmd_nodata(args):
+    _, rasters, work, _ = open_folder(args)
+    stems = [stem for _, stem in rasters]
+    if args.stem not in [*stems, steps.FOLDER_STEM]:
+        raise RuntimeError(f"Raster {args.stem} nicht im Ordner")
+    found = read_nodata(work)
+    if args.stem == steps.FOLDER_STEM:
+        found = {}
+        touched = stems
+    else:
+        found.pop(args.stem, None)
+        touched = [args.stem]
+    if args.value:
+        found[args.stem] = [float(v) for v in args.value.split(",")]
+    work.mkdir(parents=True, exist_ok=True)
+    tmp = nodata_file(work).with_suffix(".part")
+    tmp.write_text(json.dumps(found, indent=1))
+    os.replace(tmp, nodata_file(work))
+    clear_step(work, touched, "grey")
+    return {"nodata": found}
+
+
+def cmd_pixel(args):
+    _, rasters, _, _ = open_folder(args)
+    source = next((str(r) for r, stem in rasters if stem == args.stem), None)
+    if source is None:
+        raise RuntimeError(f"Raster {args.stem} nicht im Ordner")
+    x, y = (float(v) for v in args.at.split(","))
+    return {"values": steps.pixel_values(source, x, y)}
 
 
 def clear_step(work, stems, step):
@@ -219,9 +264,9 @@ def run_raster(step, raster, work, stem, p):
     if step == "down":
         return steps.down(raster, work, stem, p["target_res"], p.get("crs_fallback"))
     if step == "grey":
-        return steps.grey(work, stem, p["nodata_fallback"])
+        return steps.grey(work, stem, p["nodata_fallback"], picked_nodata(work, stem))
     if step == "mask":
-        return steps.mask(work, stem)
+        return steps.mask(work, stem, picked_nodata(work, stem) is not None)
     if step == "poly":
         return steps.polygonize(work, stem, p["connectivity"])
     if step == "holes":
@@ -378,7 +423,8 @@ def cmd_preview(args):
 
 
 COMMANDS = {"discover": cmd_discover, "state": cmd_state, "start": cmd_start, "job": cmd_job,
-            "status": cmd_status, "stop": cmd_stop, "preview": cmd_preview, "mark": cmd_mark, "trial": cmd_trial}
+            "status": cmd_status, "stop": cmd_stop, "preview": cmd_preview, "mark": cmd_mark, "trial": cmd_trial,
+            "nodata": cmd_nodata, "pixel": cmd_pixel}
 
 
 def main():
@@ -392,6 +438,7 @@ def main():
     parser.add_argument("--window", default="")
     parser.add_argument("--params", default="{}")
     parser.add_argument("--value", default="")
+    parser.add_argument("--at", default="")
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--through", action="store_true")
     args = parser.parse_args()
